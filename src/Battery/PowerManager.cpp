@@ -76,6 +76,7 @@ void PowerManager::power_good_callback(const struct device *dev, struct gpio_cal
 	ARG_UNUSED(pins);
     bool power_good = battery_controller.power_connected();
 
+    if (power_good) battery_controller.disable_charge(); // Hold CD until the first temperature check.
     k_work_submit(&fuel_gauge_work);
 
     if (power_good) {
@@ -138,11 +139,8 @@ void PowerManager::fuel_gauge_work_handler(struct k_work * work) {
         k_work_reschedule(&power_manager.power_down_work, K_NO_WAIT);
     }
 
-    if (bat.CHGINH) {
-        power_manager.charging_disabled = true;
-        battery_controller.disable_charge();
-    } else if (power_manager.charging_disabled) {
-        battery_controller.enable_charge();
+    if (battery_controller.power_connected()) {
+        power_manager.update_charger(ChargeUpdate::Monitor);
     }
 
     float current;
@@ -244,7 +242,7 @@ void PowerManager::fuel_gauge_work_handler(struct k_work * work) {
 
             if ((ts_fault >> 5) & 0x7) {
                 LOG_WRN("TS_ENABLED: %i, TS FAULT: %i", ts_fault >> 7, (ts_fault >> 5) & 0x3);
-                battery_controller.setup(power_manager._battery_settings);
+                power_manager.update_charger(ChargeUpdate::Configure);
             }
 
             LOG_DBG("------------------ Battery Info ------------------");
@@ -279,11 +277,30 @@ void PowerManager::fuel_gauge_work_handler(struct k_work * work) {
 	}
 }
 
-void PowerManager::configure_charger_for_startup() {
-    battery_controller.setup(_battery_settings);
-    // As in 2.3.2, allow the charger to supply BAT before gauge setup.
-    // The gauge may itself need BAT power when no cell is fitted.
-    battery_controller.enable_charge();
+float PowerManager::temperature_limited_current() const {
+    if (fuel_gauge.battery_status().CHGINH) return 0.0f;
+    return battery_profile_temperature_current(&_battery_settings, fuel_gauge.temperature());
+}
+
+bool PowerManager::update_charger(ChargeUpdate update) {
+    const float current = temperature_limited_current();
+    if (current > 0.0f) {
+        // A temperature stop may have skipped profile setup at boot or on USB connection.
+        const bool configure = charging_disabled || update == ChargeUpdate::Configure ||
+                               update == ChargeUpdate::ConfigureAndEnable;
+        const bool current_set = configure ? battery_controller.setup(_battery_settings, current)
+                                           : battery_controller.write_charging_control(current);
+        if (current_set) {
+            if (charging_disabled || update == ChargeUpdate::Enable || update == ChargeUpdate::ConfigureAndEnable) {
+                battery_controller.enable_charge();
+            }
+            charging_disabled = false;
+            return true;
+        }
+    }
+    battery_controller.disable_charge();
+    charging_disabled = true;
+    return false;
 }
 
 int PowerManager::begin() {
@@ -313,9 +330,11 @@ int PowerManager::begin() {
         return ret;
     }
 
-    // Never retain a previous 4.3 V profile while probing an unidentified board.
+    // Inhibit charging during the probe and set the fallback ceiling when temperature permits.
     battery_controller.disable_charge();
-    battery_controller.write_battery_voltage_control(4.2f);
+    if (temperature_limited_current() > 0.0f) {
+        battery_controller.write_battery_voltage_control(4.2f);
+    }
 
     button_state btn = battery_controller.read_button_state();
 
@@ -388,7 +407,7 @@ int PowerManager::begin() {
 
     {
         TWIMLock battery_lock(I2C1);
-        configure_charger_for_startup();
+        update_charger(ChargeUpdate::ConfigureAndEnable);
         battery_controller.set_int_callback(battery_controller_callback);
 
         // check setup
@@ -541,17 +560,7 @@ bool PowerManager::check_battery() {
             return false;
         }
 
-        const float temp = fuel_gauge.temperature();
-        if (temp < _battery_settings.temp_min || temp > _battery_settings.temp_max) {
-            battery_controller.disable_charge();
-            return false;
-        }
-        if (temp < _battery_settings.temp_fast_min || temp > _battery_settings.temp_fast_max) {
-            battery_controller.write_charging_control(_battery_settings.i_charge / 2);
-        } else {
-            battery_controller.write_charging_control(_battery_settings.i_charge);
-        }
-        battery_controller.enable_charge();
+        if (!update_charger(ChargeUpdate::Enable)) return false;
     }
 
     bat_status bs = fuel_gauge.battery_status();
@@ -760,8 +769,7 @@ void PowerManager::charge_task() {
 
     if (last_charging_state == 0) {
         LOG_INF("Setting up charge controller ........");
-        battery_controller.setup(_battery_settings);
-        battery_controller.enable_charge();
+        update_charger(ChargeUpdate::ConfigureAndEnable);
     }
 
     k_work_submit(&fuel_gauge_work);

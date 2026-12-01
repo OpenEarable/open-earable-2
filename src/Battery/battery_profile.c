@@ -53,15 +53,20 @@ const struct battery_profile *battery_profile_for_imu(uint8_t address)
     return &unidentified;
 }
 
-float battery_profile_charge_current(const struct battery_settings *settings,
-                                    float voltage, float temperature)
+float battery_profile_temperature_current(const struct battery_settings *settings, float temperature)
 {
-    if (voltage < settings->u_charge_prevent ||
-        temperature < settings->temp_min || temperature > settings->temp_max) {
+    if (!(temperature >= settings->temp_min && temperature <= settings->temp_max)) {
         return 0.0f;
     }
     if (temperature < settings->temp_fast_min || temperature > settings->temp_fast_max) {
         return settings->i_charge / 2.0f;
     }
     return settings->i_charge;
+}
+
+float battery_profile_charge_current(const struct battery_settings *settings,
+                                    float voltage, float temperature)
+{
+    if (voltage < settings->u_charge_prevent) return 0.0f;
+    return battery_profile_temperature_current(settings, temperature);
 }

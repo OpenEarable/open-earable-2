@@ -87,7 +87,7 @@ void test_legacy_comparisons_for_nonfinite_readings(void)
 {
     const struct battery_settings *s = &battery_profile_for_imu(0)->settings;
     TEST_ASSERT_EQUAL_FLOAT(80.0f, battery_profile_charge_current(s, NAN, 25.0f));
-    TEST_ASSERT_EQUAL_FLOAT(80.0f, battery_profile_charge_current(s, 3.7f, NAN));
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, battery_profile_charge_current(s, 3.7f, NAN));
     TEST_ASSERT_EQUAL_FLOAT(80.0f, battery_profile_charge_current(s, INFINITY, 25.0f));
     TEST_ASSERT_EQUAL_FLOAT(0.0f, battery_profile_charge_current(s, 3.7f, INFINITY));
 }

@@ -174,7 +174,7 @@ int BQ25120a::configure_3v3_at_boot() {
         return 0;
 }
 
-void BQ25120a::setup(const battery_settings &_battery_settings) {
+bool BQ25120a::setup(const battery_settings &_battery_settings, float charge_current) {
         TWIMLock lock(*_i2c);
         _io_error = false;
         ilim_uvlo params;
@@ -186,11 +186,12 @@ void BQ25120a::setup(const battery_settings &_battery_settings) {
         //reset();
         setup_ts_control();
         write_battery_voltage_control(_battery_settings.u_term);
-        write_charging_control(_battery_settings.i_charge);
+        bool current_set = write_charging_control(charge_current);
         write_termination_control(_battery_settings.i_term);
         write_uvlo_ilim(params);
 
         enter_high_impedance();
+        return current_set;
 }
 
 uint8_t BQ25120a::read_charging_state() {
@@ -240,11 +241,10 @@ chrg_state BQ25120a::read_charging_control() {
 }
 
 
-uint8_t BQ25120a::write_charging_control(float mA) {
-        uint8_t status = 0;
-        (void)readReg(registers::CHARGE_CTRL, &status, sizeof(status));
-
-        status &= 0x3;
+bool BQ25120a::write_charging_control(float mA) {
+        uint8_t previous;
+        if (!readReg(registers::CHARGE_CTRL, &previous, sizeof(previous))) return false;
+        uint8_t status = previous & 0x3;
 
         if (mA >= 40) {
                 if (mA > 300) mA = 300;
@@ -255,9 +255,10 @@ uint8_t BQ25120a::write_charging_control(float mA) {
                 status |= (((uint16_t)(mA - 5)) & 0x1F) << 2;
         }
 
+        if (previous == status) return true;
         writeReg(registers::CHARGE_CTRL, &status, sizeof(status));
-
-        return status;
+        uint8_t actual;
+        return readReg(registers::CHARGE_CTRL, &actual, sizeof(actual)) && actual == status;
 }
 
 
