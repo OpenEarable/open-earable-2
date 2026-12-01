@@ -57,8 +57,8 @@ public:
 
     void setup_ts_control();
 
-    /** Program the selected battery profile. I2C failures are logged. */
-    void setup(const battery_settings &_battery_settings);
+    /** Program the profile and report whether the temperature-limited current was applied. */
+    bool setup(const battery_settings &_battery_settings, float charge_current);
 
     bool power_connected();
     void enter_high_impedance();
@@ -72,7 +72,7 @@ public:
     uint8_t read_fault();
     uint8_t read_ts_fault();
     chrg_state read_charging_control();
-    uint8_t write_charging_control(float mA);
+    bool write_charging_control(float mA);
     float read_battery_voltage_control();
     uint8_t write_battery_voltage_control(float volt);
     struct chrg_state read_termination_control();

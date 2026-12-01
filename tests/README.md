@@ -128,8 +128,8 @@ python3 tests/host/battery_control/run.py
 
 They compile the production BQ25120A and TWIM drivers with simulated RTOS/I2C
 boundaries, and execute the production charging-decision, battery-update,
-manual-configuration and IMU-probe function bodies. Cases cover legacy charge
-enable after failed charger writes, low-voltage recovery, repeated charge enable
+manual-configuration and IMU-probe function bodies. Cases cover low-voltage
+recovery, temperature changes during charging, failed current writes, recovery
 after the gauge inhibit clears, battery notifications on unplug, concurrent
 charging/configuration, bus release before reboot drains workers, and a sensor
 needing 10 ms POR. The 3.3 V regulator startup tests still verify readback.
