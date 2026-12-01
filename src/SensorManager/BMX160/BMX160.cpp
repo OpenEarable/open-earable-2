@@ -8,7 +8,8 @@ LOG_MODULE_REGISTER(BMX160, CONFIG_MAIN_LOG_LEVEL);
 
 namespace {
 constexpr float EARTH_GRAVITY = 9.80665f;
-constexpr float ACCEL_SCALE_2G = (2.0f * EARTH_GRAVITY) / 32768.0f;
+// +/-8 g full scale: 4096 LSB/g
+constexpr float ACCEL_SCALE_8G = (8.0f * EARTH_GRAVITY) / 32768.0f;
 constexpr float GYRO_SCALE_2000_DPS = 2000.0f / 32768.0f;
 constexpr uint8_t FIFO_FRAME_BYTES = 21; // header + 8-byte mag + 6-byte gyro + 6-byte accel
 constexpr uint8_t BMX160_CHIP_ID = 0xD8;
@@ -151,7 +152,7 @@ bool BMX160::init()
     }
 
     _bmi.accel_cfg.odr = BMI160_ACCEL_ODR_100HZ;
-    _bmi.accel_cfg.range = BMI160_ACCEL_RANGE_2G;
+    _bmi.accel_cfg.range = BMI160_ACCEL_RANGE_8G;
     _bmi.accel_cfg.bw = BMI160_ACCEL_BW_NORMAL_AVG4;
     _bmi.accel_cfg.power = BMI160_ACCEL_NORMAL_MODE;
     _bmi.gyro_cfg.odr = BMI160_GYRO_ODR_100HZ;
@@ -310,9 +311,9 @@ int BMX160::read(BMX160Sample *samples, uint8_t max_samples)
     }
 
     for (uint8_t i = 0; i < sample_count; ++i) {
-        samples[i].accel[0] = _accel[i].x * ACCEL_SCALE_2G;
-        samples[i].accel[1] = _accel[i].y * ACCEL_SCALE_2G;
-        samples[i].accel[2] = _accel[i].z * ACCEL_SCALE_2G;
+        samples[i].accel[0] = _accel[i].x * ACCEL_SCALE_8G;
+        samples[i].accel[1] = _accel[i].y * ACCEL_SCALE_8G;
+        samples[i].accel[2] = _accel[i].z * ACCEL_SCALE_8G;
         samples[i].gyro[0] = _gyro[i].x * GYRO_SCALE_2000_DPS;
         samples[i].gyro[1] = _gyro[i].y * GYRO_SCALE_2000_DPS;
         samples[i].gyro[2] = _gyro[i].z * GYRO_SCALE_2000_DPS;
