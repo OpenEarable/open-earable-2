@@ -1,6 +1,7 @@
 #ifndef _POWER_MANAGER_H
 #define _POWER_MANAGER_H
 
+#include <atomic>
 #include <zephyr/kernel.h>
 
 #include "BQ27220.h"
@@ -43,7 +44,9 @@ private:
     void configure_charger_for_startup();
     int setup_gauge();
     bool gauge_check_pending = false;
-    bool power_on = false;
+    void configure_3v3(int attempts);
+    std::atomic<bool> rail_ready{false};
+    std::atomic<bool> power_on{false};
     bool charging_disabled = false;
     uint16_t last_charging_state = 0;
 

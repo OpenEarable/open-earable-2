@@ -20,6 +20,7 @@ def function(path, signature):
 with tempfile.TemporaryDirectory(prefix='oe-battery-control-') as temp:
     temp=Path(temp)
     (temp/'production_functions.inc').write_text('\n'.join([
+        function('src/Battery/PowerManager.cpp','void PowerManager::configure_3v3('),
         function('src/Battery/PowerManager.cpp','void PowerManager::configure_charger_for_startup()'),
         function('src/Battery/PowerManager.cpp','int PowerManager::setup_gauge()'),
         function('src/Battery/PowerManager.cpp','bool PowerManager::gauge_ready()'),

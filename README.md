@@ -218,6 +218,11 @@ hardware support.
 Use `battery info` on the serial shell to inspect the detected profile, charger
 voltage readback and gauge target. The selected profile remains fixed until
 reboot, so a later sensor initialization cannot raise the fallback voltage.
+At startup the application tries to configure the 3.3 V rail up to three
+times, 20 ms apart. If this fails, USB charging can proceed with the LED off.
+The charging loop retries once per second while USB power is present. The LED
+and SD card wait for successful rail configuration.
+
 As in 2.3.2, USB charging is enabled before gauge configuration, which can power
 the battery-side gauge when no cell is fitted. Charger enable is not gated on a
 successful fuel-gauge availability check. Each gauge configuration mode change

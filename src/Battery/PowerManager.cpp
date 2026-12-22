@@ -114,7 +114,7 @@ void PowerManager::battery_controller_work_handler(struct k_work * work) {
         power_manager.power_on = !power_manager.power_on;
         //LOG_INF("Power on: %i", power_manager.power_on);
 
-        if (!power_manager.power_on) power_manager.power_down();
+        if (!power_manager.power_on && power_manager.rail_ready) power_manager.power_down();
     }
 
 }
@@ -139,7 +139,8 @@ void PowerManager::fuel_gauge_work_handler(struct k_work * work) {
     //if (bat.FD) k_work_reschedule(&power_manager.power_down_work, K_NO_WAIT);
     if (power_manager.power_on && bat.SYSDWN) {
         LOG_WRN("Battery reached system down voltage.");
-        k_work_reschedule(&power_manager.power_down_work, K_NO_WAIT);
+        if (power_manager.rail_ready) k_work_reschedule(&power_manager.power_down_work, K_NO_WAIT);
+        else power_manager.power_on = false;
     }
 
     if (bat.CHGINH) {
@@ -303,6 +304,15 @@ bool PowerManager::gauge_ready() {
     return state.valid && !state.CFG_UPDATE && state.INITCOMP;
 }
 
+void PowerManager::configure_3v3(int attempts) {
+    for (int i = 0; i < attempts && !rail_ready; ++i) {
+        if (i) k_msleep(20);
+        if (battery_controller.configure_3v3_at_boot() != 0) continue;
+        const int ret = pm_device_runtime_enable(ls_3_3);
+        rail_ready = ret == 0 || ret == -EALREADY;
+    }
+}
+
 int PowerManager::begin() {
     earable_state oe_state{};
 
@@ -324,11 +334,8 @@ int PowerManager::begin() {
     if (boot_events & BOOT_CHARGER_RESET) bat_state |= 1 << 4;
 
     // Configure the rail before the LED, SD card or sensors can acquire it.
-    ret = battery_controller.configure_3v3_at_boot();
-    if (ret) {
-        LOG_ERR("Failed to configure 3.3 V rail: %d", ret);
-        return ret;
-    }
+    configure_3v3(3);
+    if (!rail_ready) LOG_WRN("3.3 V unavailable, continuing charger startup");
 
     // Never retain a previous 4.3 V profile while probing an unidentified board.
     battery_controller.disable_charge();
@@ -353,7 +360,7 @@ int PowerManager::begin() {
     
     if (reset_reas & RESET_RESETREAS_RESETPIN_Msk) {
         oe_boot_state.timer_reset = bat_state & (1 << 4);
-        power_on |= oe_boot_state.timer_reset;
+        power_on = power_on || oe_boot_state.timer_reset;
     }
 
     /*if (reset_reas & RESET_RESETREAS_DOG1_Msk) {
@@ -388,12 +395,8 @@ int PowerManager::begin() {
             _battery_profile->name, _imu_address,
             (unsigned)(_battery_settings.u_term * 1000.0f));
 
-    const auto indicate_usb_power = [&oe_state] {
-        if (oe_state.charging_state == POWER_CONNECTED) return;
-
-        if (pm_device_runtime_enable(ls_3_3) != 0) {
-            LOG_WRN("Error setting up load switch 3.3V.");
-        }
+    const auto indicate_usb_power = [this, &oe_state] {
+        if (!rail_ready || oe_state.charging_state == POWER_CONNECTED) return;
         oe_state.charging_state = POWER_CONNECTED;
         state_indicator.init(oe_state);
     };
@@ -451,15 +454,21 @@ int PowerManager::begin() {
 
         k_work_schedule(&charge_ctrl_delayable, K_NO_WAIT);
 
-        while(!power_on && battery_controller.power_connected()) {
-            //__WFE();
+        while ((!power_on || !rail_ready) && battery_controller.power_connected()) {
             k_sleep(K_SECONDS(1));
+            if (!rail_ready && battery_controller.power_connected()) {
+                configure_3v3(1);
+                if (rail_ready) {
+                    indicate_usb_power();
+                    k_work_submit(&fuel_gauge_work);
+                }
+            }
         }
     } else {
         oe_state.charging_state = DISCHARGING;
     }
 
-    if (!power_on) return power_down();
+    if (!power_on || !rail_ready) return power_down();
 
     //TODO: check power on condition
     // either not charging and edv1 or charging and edv0 and temperature
@@ -472,11 +481,6 @@ int PowerManager::begin() {
     //if (voltage != 3.3) battery_controller.write_LDO_voltage_control(3.3);
 
     battery_controller.enter_high_impedance();
-
-    ret = pm_device_runtime_enable(ls_3_3);
-    if (ret != 0) {
-        LOG_WRN("Error setting up load switch 3.3V.");
-    }
 
     ret = pm_device_runtime_enable(ls_sd);
     if (ret != 0) {
@@ -690,8 +694,10 @@ int PowerManager::power_down(bool fault, bool stay_off_while_charging) {
     // power disonnected
     // prepare interrupts
 
-    led_controller.begin();
-    led_controller.power_off();
+    if (rail_ready) {
+        led_controller.begin();
+        led_controller.power_off();
+    }
 
     stop_sensor_manager();
 

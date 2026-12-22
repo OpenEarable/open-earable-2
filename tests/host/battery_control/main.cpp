@@ -13,12 +13,16 @@ const device fake_device{};
 std::atomic<uint64_t> clock_us{0};
 bool cd_high=true,usb_power=true,lsctrl_high=true;
 static uint8_t regs[256];
+static int ldo_reads=0;
+static constexpr int ls_3_3=3;
+static int pm_device_runtime_enable(int) {return 0;}
 static int fail_read=-1,fail_write=-1,drop_write=-1;
 int i2c_burst_read(const device *,uint16_t addr,uint8_t reg,uint8_t *data,uint32_t len) {
     if(addr==0x68 || addr==0x69) {
         if(clock_us<10000 || addr!=0x69)return -EIO;
         data[0]=0xd1;return 0;
     }
+    if(reg==7) ++ldo_reads;
     if(reg==fail_read)return -EIO;
     std::memcpy(data,regs+reg,len);
     // Hardware observation: a read of 0x07 consumes the adjacent wake flags,
@@ -73,7 +77,9 @@ struct PowerManager {
     bool gauge_check_pending=false;
     bool gauge_ready();
     int setup_gauge();
-    bool power_on=true,charging_disabled=false;
+    void configure_3v3(int);
+    std::atomic<bool> rail_ready{false},power_on{true};
+    bool charging_disabled=false;
     battery_settings _battery_settings=battery_profile_for_imu(0x69)->settings;
     uint16_t last_charging_state=1;
     charging_state last_charging_msg_state=DISCHARGING;
@@ -138,6 +144,7 @@ static void reset() {
     usb_power=true;cd_high=false;lsctrl_high=true;
     assert(battery_controller.begin()==0 && cd_high);
     power_manager.power_on=true;power_manager.charging_disabled=false;
+    power_manager.rail_ready=false;ldo_reads=0;
     power_manager.last_charging_state=1;
     power_manager._battery_settings=battery_profile_for_imu(0x69)->settings;
     fuel_gauge.level=70;fuel_gauge.voltage_value=3.8f;fuel_gauge.temperature_value=25.0f;
@@ -240,7 +247,22 @@ int main() {
     }
     reset();regs[7]=0xfc;drop_write=7;
     assert(battery_controller.configure_3v3_at_boot()==-EIO && !lsctrl_high);
-    std::puts("PASS: failed, ignored and unreadable 3.3 V writes stop startup with LSCTRL low");
+    std::puts("PASS: failed, ignored and unreadable 3.3 V writes leave LSCTRL low");
+    reset();fail_read=7;
+    const auto start=clock_us.load();
+    power_manager.configure_3v3(3);
+    assert(!power_manager.rail_ready && ldo_reads==3 && clock_us-start>=40000);
+    power_manager.configure_charger_for_startup();
+    assert(!cd_high && !lsctrl_high);
+    power_manager.configure_3v3(1);
+    assert(ldo_reads==4 && !cd_high && !power_manager.rail_ready);
+    fail_read=-1;
+    power_manager.configure_3v3(1);
+    assert(!cd_high && power_manager.rail_ready && regs[7]==0x64);
+    lsctrl_high=true;
+    power_manager.configure_3v3(1);
+    assert(lsctrl_high);
+    std::puts("PASS: 3.3 V retries preserve charging and leave a working rail alone");
     // Once CHGINH clears, 2.2.9 continues to enable on subsequent gauge updates.
     reset();configured();regs[0]=0x40;fuel_gauge.status.CHGINH=true;
     PowerManager::fuel_gauge_work_handler(nullptr);
