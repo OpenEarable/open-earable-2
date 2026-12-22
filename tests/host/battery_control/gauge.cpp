@@ -14,6 +14,7 @@
 #define CONFIG_BATTERY_FC_VOLTAGE_OFFSET 10
 static int64_t k_uptime_get() { return clock_us.load()/1000; }
 #include "BQ27220.cpp"
+#include "battery_profile.h"
 
 const device fake_device{};
 std::atomic<uint64_t> clock_us{0};
@@ -50,14 +51,14 @@ int i2c_burst_write(const device *,uint16_t,uint8_t reg,const uint8_t *data,uint
     return 0;
 }
 
-int main() {
+static void check_setup(const battery_settings &settings) {
     for (auto f : {None,Transient,Offline,LostEnter,StuckEnter,BadProfile,StuckExit,UnreadableExit}) {
         fault=f;
         config=exit_sent=profile_written=sealed=false;
         polls=0;
         clock_us=0;
         assert(fuel_gauge.begin()==0);
-        const int ret=fuel_gauge.setup(battery_settings{});
+        const int ret=fuel_gauge.setup(settings);
         assert(k_uptime_get()<8000);
         assert(profile_written==(f!=Offline && f!=LostEnter && f!=StuckEnter));
         assert(exit_sent==profile_written);
@@ -66,7 +67,11 @@ int main() {
         else if (f==Offline || f==LostEnter || f==BadProfile) assert(ret==-EIO);
         else assert(ret==-ETIMEDOUT && k_uptime_get()>=5000);
     }
-    std::puts("PASS: bounded gauge entry and exit, profile errors and failed status reads");
+}
+
+int main() {
+    for (uint8_t imu : {0x68,0x69,0x00}) check_setup(battery_profile_for_imu(imu)->settings);
+    std::puts("PASS: bounded gauge entry and exit, profile errors and failed status reads on all profiles");
     for (auto f : {Offline,None}) {
         fault=f;
         bool valid;
