@@ -103,7 +103,8 @@ void BQ27220::writeReg(uint8_t reg, uint8_t *buffer, uint16_t len) {
 bat_status BQ27220::battery_status() {
         bat_status status;
         uint16_t val = 0;
-        (void)readReg(registers::FLAGS, (uint8_t *) &val, sizeof(val));
+        status.valid = readReg(registers::FLAGS, (uint8_t *) &val, sizeof(val));
+        if (!status.valid) return status;
 
         status.DSG = val & 0x1;
         status.SYSDWN = val & (1 << 1);
@@ -127,7 +128,7 @@ bat_status BQ27220::battery_status() {
 gauge_status BQ27220::gauging_state() {
         gauge_status status;
 
-        uint16_t state;
+        uint16_t state = 0;
 
         uint16_t command = GAUGING_STATUS;
         writeReg(0x3E, (uint8_t *) &command, sizeof(command));
@@ -140,17 +141,19 @@ gauge_status BQ27220::gauging_state() {
         return status;
 }
 
-float BQ27220::temperature() {
+float BQ27220::temperature(bool *valid) {
         uint16_t temp_K = 0;
-        (void)readReg(registers::TEMP, (uint8_t *) &temp_K, sizeof(temp_K));
+        const bool ok = readReg(registers::TEMP, (uint8_t *) &temp_K, sizeof(temp_K));
+        if (valid) *valid = ok;
 
         float temp = temp_K / 10.0 - 273.15;
         return temp;
 }
 
-float BQ27220::voltage() {
+float BQ27220::voltage(bool *valid) {
         uint16_t mV = 0;
-        (void)readReg(registers::VOLT, (uint8_t *) &mV, sizeof(mV));
+        const bool ok = readReg(registers::VOLT, (uint8_t *) &mV, sizeof(mV));
+        if (valid) *valid = ok;
 
         float v = mV / 1000.0;
         return v;

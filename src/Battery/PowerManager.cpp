@@ -146,12 +146,7 @@ void PowerManager::fuel_gauge_work_handler(struct k_work * work) {
         else power_manager.power_on = false;
     }
 
-    if (bat.CHGINH) {
-        power_manager.charging_disabled = true;
-        battery_controller.disable_charge();
-    } else if (power_manager.charging_disabled) {
-        battery_controller.enable_charge();
-    }
+    if (battery_controller.power_connected()) power_manager.update_charge_temperature(bat);
 
     float current;
     float target_current;
@@ -252,7 +247,7 @@ void PowerManager::fuel_gauge_work_handler(struct k_work * work) {
 
             if ((ts_fault >> 5) & 0x7) {
                 LOG_WRN("TS_ENABLED: %i, TS FAULT: %i", ts_fault >> 7, (ts_fault >> 5) & 0x3);
-                battery_controller.setup(power_manager._battery_settings);
+                battery_controller.setup(power_manager._battery_settings, power_manager.reduced_current);
             }
 
             LOG_DBG("------------------ Battery Info ------------------");
@@ -553,39 +548,50 @@ void PowerManager::set_error_led(int val) {
     gpio_pin_set_dt(&error_led, val > 0 ? 1 : 0);
 }
 
+void PowerManager::update_charge_temperature(const bat_status &bat) {
+    bool valid;
+    const float temp = fuel_gauge.temperature(&valid);
+    if (bat.CHGINH || (valid && (temp < _battery_settings.temp_min || temp > _battery_settings.temp_max))) {
+        charging_disabled = true;
+        battery_controller.disable_charge();
+        return;
+    }
+    // A missing reading cannot clear a previous temperature inhibit.
+    if (!valid || !bat.valid) return;
+
+    const bool reduce = temp < _battery_settings.temp_fast_min || temp > _battery_settings.temp_fast_max;
+    if (reduce != reduced_current) {
+        reduced_current = reduce;
+        battery_controller.setup(_battery_settings, reduced_current);
+    }
+    if (charging_disabled) {
+        charging_disabled = false;
+        battery_controller.enable_charge();
+    }
+}
+
 bool PowerManager::check_battery() {
     TWIMLock battery_lock(I2C1);
     gauge_check_pending = false;
-    bool charging = battery_controller.power_connected();
+    const bat_status bs = fuel_gauge.battery_status();
+    if (battery_controller.power_connected()) {
+        update_charge_temperature(bs);
+        if (charging_disabled) return false;
 
-    if (charging) {
-        float voltage = fuel_gauge.voltage();
-
+        bool valid;
+        const float voltage = fuel_gauge.voltage(&valid);
+        if (!valid) {
+            // Preserve the CD decision and retry even if the charger stays in UVLO.
+            gauge_check_pending = true;
+            return false;
+        }
         if (voltage < _battery_settings.u_charge_prevent) {
             battery_controller.disable_charge();
             return false;
         }
-
-        const float temp = fuel_gauge.temperature();
-        if (temp < _battery_settings.temp_min || temp > _battery_settings.temp_max) {
-            battery_controller.disable_charge();
-            return false;
-        }
-        if (temp < _battery_settings.temp_fast_min || temp > _battery_settings.temp_fast_max) {
-            battery_controller.write_charging_control(_battery_settings.i_charge / 2);
-        } else {
-            battery_controller.write_charging_control(_battery_settings.i_charge);
-        }
         battery_controller.enable_charge();
     }
-
-    bat_status bs = fuel_gauge.battery_status();
-    if (bs.SYSDWN) return false;
-
-    //gauge_status gs = fuel_gauge.gauging_state();
-    //if (gs.edv1) return false; // critical battery state
-
-    return true;
+    return !bs.SYSDWN;
 }
 
 void PowerManager::get_battery_status(battery_level_status &status) {
@@ -787,8 +793,8 @@ void PowerManager::charge_task() {
 
     if (last_charging_state == 0) {
         LOG_INF("Setting up charge controller ........");
-        battery_controller.setup(_battery_settings);
-        battery_controller.enable_charge();
+        battery_controller.setup(_battery_settings, reduced_current);
+        if (!charging_disabled) battery_controller.enable_charge();
     }
 
     k_work_submit(&fuel_gauge_work);

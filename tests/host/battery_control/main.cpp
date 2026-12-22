@@ -70,7 +70,7 @@ static int zbus_chan_pub(int *,battery_data *value,int) {
     published_msg=*value;published++;return 0;
 }
 struct battery_level_status {uint32_t flags=0,power_state=0;};
-struct bat_status {bool SYSDWN=false,CHGINH=false,BATTPRES=true,FC=false,FD=false;};
+struct bat_status {bool valid=true,SYSDWN=false,CHGINH=false,BATTPRES=true,FC=false,FD=false;};
 struct gauge_status {bool edv1=false,edv2=false;};
 struct op_state {bool valid=true,CFG_UPDATE=false,INITCOMP=true;};
 struct PowerManager {
@@ -79,6 +79,8 @@ struct PowerManager {
     int setup_gauge();
     void configure_3v3(int);
     std::atomic<bool> rail_ready{false},power_on{true};
+    void update_charge_temperature(const bat_status &bat);
+    bool reduced_current = false;
     bool charging_disabled=false;
     battery_settings _battery_settings=battery_profile_for_imu(0x69)->settings;
     uint16_t last_charging_state=1;
@@ -102,18 +104,20 @@ k_work_delayable PowerManager::charge_ctrl_delayable,PowerManager::power_down_wo
 struct Gauge {
     uint8_t level=70;
     float voltage_value=3.8f, temperature_value=25.0f;
+    bool voltage_valid=true,temperature_valid=true;
     bat_status status;
     gauge_status gauge;
     float state_of_charge(){return level;}
     float current(){return 100.0f;}
     float charge_current(){return 100.0f;}
     gauge_status gauging_state(){return gauge;}
-    float voltage() {
+    float voltage(bool *valid=nullptr) {
+        if (valid) *valid=voltage_valid;
         std::unique_lock<std::mutex> lock(signals);
         if(pause_worker){worker_at_voltage=true;cv.notify_all();cv.wait(lock,[]{return release_worker;});}
         return voltage_value;
     }
-    float temperature(){return temperature_value;}
+    float temperature(bool *valid=nullptr){if(valid)*valid=temperature_valid;return temperature_value;}
     bat_status battery_status(){return status;}
     op_state state;
     op_state operation_state(){return state;}
@@ -144,6 +148,8 @@ static void reset() {
     usb_power=true;cd_high=true;lsctrl_high=true;
     assert(battery_controller.begin()==0 && !cd_high);
     power_manager.power_on=true;power_manager.charging_disabled=false;
+    power_manager.gauge_check_pending=false;power_manager.reduced_current=false;
+    fuel_gauge.voltage_valid=fuel_gauge.temperature_valid=true;
     power_manager.rail_ready=false;ldo_reads=0;
     power_manager.last_charging_state=1;
     power_manager._battery_settings=battery_profile_for_imu(0x69)->settings;
@@ -203,12 +209,15 @@ int main() {
         assert(!cd_high && battery_update_pending);
     }
     std::puts("PASS: charger setup does not gate legacy charge enable on write or readback errors");
-    // A gauge read failure is represented by the driver's zero voltage result.
-    reset();fuel_gauge.voltage_value=0.0f;power_manager.last_charging_state=0;
-    assert(!power_manager.check_battery() && cd_high);
-    power_manager.charge_task();
-    assert(!cd_high && battery_update_pending);
-    std::puts("PASS: gauge read failure does not latch out legacy charger recovery");
+    reset();configured();regs[0]=0xc0;regs[1]=0x20;
+    power_manager.gauge_check_pending=true;
+    fuel_gauge.voltage_valid=false;fuel_gauge.voltage_value=0;
+    PowerManager::fuel_gauge_work_handler(nullptr);
+    assert(!cd_high && power_manager.gauge_check_pending);
+    fuel_gauge.voltage_valid=true;fuel_gauge.voltage_value=2.8f;
+    PowerManager::fuel_gauge_work_handler(nullptr);
+    assert(!cd_high && !power_manager.gauge_check_pending);
+    std::puts("PASS: failed first voltage read on gauge recovery retries without inhibiting USB precharge");
     for(uint8_t address : {0x68,0x69,0x00}) {
         reset();power_manager._battery_settings=battery_profile_for_imu(address)->settings;
         configured();assert(power_manager.check_battery() && !cd_high);
@@ -236,7 +245,16 @@ int main() {
     reset();configured();fuel_gauge.temperature_value=46.0f;
     assert(!power_manager.check_battery() && cd_high);
     power_manager.last_charging_state=0;power_manager.charge_task();
-    assert(!cd_high); // Pre-2.3.3 setup did not recheck temperature.
+    assert(cd_high);
+    fuel_gauge.temperature_value=12;
+    PowerManager::fuel_gauge_work_handler(nullptr);
+    assert(!cd_high && battery_controller.read_charging_control().mAh==40);
+    power_manager.last_charging_state=0;power_manager.charge_task();
+    assert(!cd_high && battery_controller.read_charging_control().mAh==40);
+    fuel_gauge.temperature_value=25;
+    PowerManager::fuel_gauge_work_handler(nullptr);
+    assert(battery_controller.read_charging_control().mAh==90);
+    std::puts("PASS: charger setup preserves temperature inhibition and reduced current until recovery");
     reset();configured();fuel_gauge.voltage_value=2.4f;
     power_manager.last_charging_state=0;drop_write=5;regs[5]=0x8c;
     power_manager.charge_task();assert(!cd_high);
@@ -289,17 +307,24 @@ int main() {
     power_manager.configure_3v3(1);
     assert(lsctrl_high);
     std::puts("PASS: 3.3 V retries preserve charging and leave a working rail alone");
-    // Once CHGINH clears, 2.2.9 continues to enable on subsequent gauge updates.
     reset();configured();regs[0]=0x40;fuel_gauge.status.CHGINH=true;
     PowerManager::fuel_gauge_work_handler(nullptr);
     assert(cd_high && power_manager.charging_disabled);
-    fuel_gauge.status.CHGINH=false;fuel_gauge.temperature_value=46.0f;
+    power_manager.last_charging_state=0;power_manager.charge_task();
+    assert(cd_high);
+    fuel_gauge.status.CHGINH=false;fuel_gauge.status.valid=false;
     PowerManager::fuel_gauge_work_handler(nullptr);
-    assert(!cd_high && power_manager.charging_disabled);
-    battery_controller.disable_charge();
+    assert(cd_high);
+    fuel_gauge.status.valid=true;fuel_gauge.temperature_valid=false;
     PowerManager::fuel_gauge_work_handler(nullptr);
-    assert(!cd_high && power_manager.charging_disabled);
-    std::puts("PASS: cleared CHGINH re-enables charging on subsequent gauge updates");
+    assert(cd_high);
+    fuel_gauge.temperature_valid=true;fuel_gauge.temperature_value=46;
+    PowerManager::fuel_gauge_work_handler(nullptr);
+    assert(cd_high);
+    fuel_gauge.temperature_value=25;
+    PowerManager::fuel_gauge_work_handler(nullptr);
+    assert(!cd_high && !power_manager.charging_disabled);
+    std::puts("PASS: CHGINH remains effective until valid status and temperature allow automatic recovery");
 
     reset();configured();regs[0]=0x40;
     PowerManager::fuel_gauge_work_handler(nullptr);

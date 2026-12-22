@@ -24,9 +24,10 @@ static enum Fault { None, Transient, Offline, LostEnter, StuckEnter, BadProfile,
 
 int i2c_burst_read(const device *,uint16_t,uint8_t reg,uint8_t *data,uint32_t len) {
     std::memset(data,0,len);
+    if (fault==Offline) return -EIO;
     if (reg==BQ27220::OP_STAT) {
         assert(++polls<100);
-        if (fault==Offline || (fault==Transient && polls==2) || (fault==UnreadableExit && exit_sent)) return -EIO;
+        if ((fault==Transient && polls==2) || (fault==UnreadableExit && exit_sent)) return -EIO;
         if (config) data[1]=4;
     }
     return 0;
@@ -66,4 +67,13 @@ int main() {
         else assert(ret==-ETIMEDOUT && k_uptime_get()>=5000);
     }
     std::puts("PASS: bounded gauge entry and exit, profile errors and failed status reads");
+    for (auto f : {Offline,None}) {
+        fault=f;
+        bool valid;
+        assert(fuel_gauge.voltage(&valid)==0 && valid==(f==None));
+        assert(fuel_gauge.temperature(&valid)<-270 && valid==(f==None));
+        assert(fuel_gauge.battery_status().valid==(f==None));
+        assert(!fuel_gauge.gauging_state().edv1);
+    }
+    std::puts("PASS: gauge distinguishes failed reads from valid zero registers");
 }

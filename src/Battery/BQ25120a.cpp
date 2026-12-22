@@ -172,7 +172,7 @@ int BQ25120a::configure_3v3_at_boot() {
         return 0;
 }
 
-void BQ25120a::setup(const battery_settings &_battery_settings) {
+void BQ25120a::setup(const battery_settings &_battery_settings, bool reduced_current) {
         TWIMLock lock(*_i2c);
         _io_error = false;
         ilim_uvlo params;
@@ -184,7 +184,7 @@ void BQ25120a::setup(const battery_settings &_battery_settings) {
         //reset();
         setup_ts_control();
         write_battery_voltage_control(_battery_settings.u_term);
-        write_charging_control(_battery_settings.i_charge);
+        write_charging_control(reduced_current ? _battery_settings.i_charge / 2 : _battery_settings.i_charge);
         write_termination_control(_battery_settings.i_term);
         write_uvlo_ilim(params);
 

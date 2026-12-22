@@ -14,6 +14,7 @@
 #define BQ27220_RAM_TIMEOUT_US 1000
 
 struct bat_status {
+        bool valid = false;
         bool DSG = false;
         bool SYSDWN = false;
         bool TDA = false;
@@ -119,8 +120,8 @@ public:
     int begin();
 
     bat_status battery_status();
-    float temperature();
-    float voltage();
+    float temperature(bool *valid = nullptr);
+    float voltage(bool *valid = nullptr);
     float capacity();
     float time_to_full();
     float time_to_empty();

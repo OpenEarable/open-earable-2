@@ -47,6 +47,8 @@ private:
     void configure_3v3(int attempts);
     std::atomic<bool> rail_ready{false};
     std::atomic<bool> power_on{false};
+    void update_charge_temperature(const bat_status &bat);
+    bool reduced_current = false;
     bool charging_disabled = false;
     uint16_t last_charging_state = 0;
 

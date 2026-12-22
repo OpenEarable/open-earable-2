@@ -58,7 +58,7 @@ public:
     void setup_ts_control();
 
     /** Program the selected battery profile. I2C failures are logged. */
-    void setup(const battery_settings &_battery_settings);
+    void setup(const battery_settings &_battery_settings, bool reduced_current = false);
 
     bool power_connected();
     void enter_high_impedance();
