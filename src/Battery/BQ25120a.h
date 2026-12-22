@@ -93,6 +93,7 @@ private:
     // Collect I/O errors for the verified 3.3 V regulator setup.
     bool _io_error = false;
     bool _pins_ready = false;
+    bool _cd_for_i2c = false;
     bool readReg(uint8_t reg, uint8_t * buffer, uint16_t len);
     void writeReg(uint8_t reg, uint8_t * buffer, uint16_t len);
 

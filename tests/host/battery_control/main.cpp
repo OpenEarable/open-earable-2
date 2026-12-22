@@ -170,13 +170,24 @@ int main() {
     assert(cd_high);
     battery_controller.enter_high_impedance();
     assert(!cd_high);
+    battery_controller.exit_high_impedance();
+    usb_power=true; // USB arrives before the battery-only I2C access ends.
+    battery_controller.enter_high_impedance();
+    assert(!cd_high);
+    battery_controller.disable_charge();
+    battery_controller.exit_high_impedance();
+    battery_controller.enter_high_impedance();
+    assert(cd_high); // A USB status read must preserve an actual charge inhibit.
     std::puts("PASS: CD starts low despite IRQ failures and wakes I2C on battery power");
     // On USB, the selected voltage is programmed and BAT is enabled before
     // gauge configuration, even when the gauge is not yet responsive.
     for (uint8_t address : {uint8_t(0x68), uint8_t(0x69), uint8_t(0)}) {
         reset();power_manager._battery_settings=battery_profile_for_imu(address)->settings;
+        regs[3]=0x03; // Retained CE and HZ_MODE both block charging.
         power_manager.configure_charger_for_startup();
         assert(!cd_high);
+        assert((regs[3]&3)==0);
+        assert(battery_controller.read_charging_control().mAh==power_manager._battery_settings.i_charge);
         assert(std::fabs(battery_controller.read_battery_voltage_control()-power_manager._battery_settings.u_term)<0.005f);
     }
     reset();usb_power=false;power_manager.configure_charger_for_startup();

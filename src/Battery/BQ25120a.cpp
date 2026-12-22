@@ -239,10 +239,9 @@ chrg_state BQ25120a::read_charging_control() {
 
 
 uint8_t BQ25120a::write_charging_control(float mA) {
+        // CD controls charge inhibition. Clear retained CE and HZ_MODE when
+        // programming the current, otherwise even CD low can leave BAT off.
         uint8_t status = 0;
-        (void)readReg(registers::CHARGE_CTRL, &status, sizeof(status));
-
-        status &= 0x3;
 
         if (mA >= 40) {
                 if (mA > 300) mA = 300;
@@ -419,22 +418,30 @@ bool BQ25120a::power_connected() {
 }
 
 void BQ25120a::enter_high_impedance() {
-        if (!power_connected()) gpio_pin_set_dt(&cd_pin, 0);
+        TWIMLock lock(*_i2c);
+        // USB may have arrived while CD was high for battery-only I2C.
+        if (_cd_for_i2c || !power_connected()) gpio_pin_set_dt(&cd_pin, 0);
+        _cd_for_i2c = false;
 }
 
 void BQ25120a::exit_high_impedance() {
+        TWIMLock lock(*_i2c);
         if (!power_connected()) {
                 gpio_pin_set_dt(&cd_pin, 1);
+                _cd_for_i2c = true;
                 last_high_z = micros();
         }
 }
 
 void BQ25120a::disable_charge() {
+        TWIMLock lock(*_i2c);
+        _cd_for_i2c = false;
         if (power_connected()) gpio_pin_set_dt(&cd_pin, 1);
 }
 
 void BQ25120a::enable_charge() {
         TWIMLock lock(*_i2c);
+        _cd_for_i2c = false;
         if (power_connected()) gpio_pin_set_dt(&cd_pin, 0);
 }
 

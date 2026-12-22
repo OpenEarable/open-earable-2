@@ -106,9 +106,12 @@ void PowerManager::battery_controller_work_handler(struct k_work * work) {
     //uint8_t val = gpio_pin_get_dt(&power_manager.error_led);
     //gpio_pin_set_dt(&power_manager.error_led, 1 - val);
 
-    battery_controller.exit_high_impedance();
-    state = battery_controller.read_button_state();
-    battery_controller.enter_high_impedance();
+    {
+        TWIMLock battery_lock(I2C1);
+        battery_controller.exit_high_impedance();
+        state = battery_controller.read_button_state();
+        battery_controller.enter_high_impedance();
+    }
 
     if (state.wake_2) {
         power_manager.power_on = !power_manager.power_on;
