@@ -57,8 +57,9 @@ public:
 
     void setup_ts_control();
 
-    /** Program the selected battery profile. I2C failures are logged. */
+    /** Program the profile and check that the charger accepted it. */
     void setup(const battery_settings &_battery_settings, bool reduced_current = false);
+    bool needs_setup() const { return _retry_setup; }
 
     bool power_connected();
     void enter_high_impedance();
@@ -90,10 +91,12 @@ public:
     int set_int_callback(gpio_callback_handler_t handler);
 private:
     uint8_t _pending_button_wake = 0;
-    // Collect I/O errors for the verified 3.3 V regulator setup.
+    // Collect I/O errors for the regulator and charger setup transactions.
     bool _io_error = false;
+    bool _retry_setup = false;
+    bool _profile_exceeded = false;
     bool _pins_ready = false;
-    bool _cd_for_i2c = false;
+    bool _inhibit_requested = false;
     bool readReg(uint8_t reg, uint8_t * buffer, uint16_t len);
     void writeReg(uint8_t reg, uint8_t * buffer, uint16_t len);
 

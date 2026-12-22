@@ -791,7 +791,7 @@ void PowerManager::charge_task() {
 
     //LOG_INF("Charger Watchdog ...................");
 
-    if (last_charging_state == 0) {
+    if (last_charging_state == 0 || battery_controller.needs_setup()) {
         LOG_INF("Setting up charge controller ........");
         battery_controller.setup(_battery_settings, reduced_current);
         if (!charging_disabled) battery_controller.enable_charge();

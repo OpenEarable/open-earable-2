@@ -181,12 +181,31 @@ void BQ25120a::setup(const battery_settings &_battery_settings, bool reduced_cur
 
         exit_high_impedance();
 
-        //reset();
         setup_ts_control();
-        write_battery_voltage_control(_battery_settings.u_term);
-        write_charging_control(reduced_current ? _battery_settings.i_charge / 2 : _battery_settings.i_charge);
-        write_termination_control(_battery_settings.i_term);
-        write_uvlo_ilim(params);
+        const uint8_t voltage = write_battery_voltage_control(_battery_settings.u_term);
+        const float mA = reduced_current ? _battery_settings.i_charge / 2 : _battery_settings.i_charge;
+        const uint8_t charge = write_charging_control(mA);
+        const uint8_t term = write_termination_control(_battery_settings.i_term);
+        const uint8_t input = write_uvlo_ilim(params);
+
+        // Compare encoded values, including the 45 mA request rounded to 40 mA.
+        // A dropped write can leave an earlier, higher voltage or current active.
+        uint8_t v = 0, c = 0, t = 0, i = 0;
+        const bool got_v = readReg(registers::BAT_VOL_CTRL, &v, 1);
+        const bool got_c = readReg(registers::CHARGE_CTRL, &c, 1);
+        const bool got_t = readReg(registers::TERM_CTRL, &t, 1);
+        readReg(registers::ILIM_UVLO, &i, 1);
+        const uint8_t ts = read_ts_fault();
+        _retry_setup = _io_error || v != voltage || c != charge || t != term ||
+                       (i & 0x3f) != input || (ts & 0x80);
+        if ((got_v && (v >> 1) > (voltage >> 1)) ||
+            (got_c && (c >> 2) > (charge >> 2)) ||
+            (got_t && (t >> 2) > (term >> 2))) {
+                _profile_exceeded = true;
+        } else if (!_retry_setup) {
+                _profile_exceeded = false;
+        }
+        if (_retry_setup) LOG_WRN("Charger profile not confirmed, retrying on USB");
 
         enter_high_impedance();
 }
@@ -420,29 +439,28 @@ bool BQ25120a::power_connected() {
 void BQ25120a::enter_high_impedance() {
         TWIMLock lock(*_i2c);
         // USB may have arrived while CD was high for battery-only I2C.
-        if (_cd_for_i2c || !power_connected()) gpio_pin_set_dt(&cd_pin, 0);
-        _cd_for_i2c = false;
+        // Restore the requested state, including any confirmed profile mismatch.
+        gpio_pin_set_dt(&cd_pin, power_connected() && (_inhibit_requested || _profile_exceeded));
 }
 
 void BQ25120a::exit_high_impedance() {
         TWIMLock lock(*_i2c);
         if (!power_connected()) {
                 gpio_pin_set_dt(&cd_pin, 1);
-                _cd_for_i2c = true;
                 last_high_z = micros();
         }
 }
 
 void BQ25120a::disable_charge() {
         TWIMLock lock(*_i2c);
-        _cd_for_i2c = false;
-        if (power_connected()) gpio_pin_set_dt(&cd_pin, 1);
+        _inhibit_requested = true;
+        enter_high_impedance();
 }
 
 void BQ25120a::enable_charge() {
         TWIMLock lock(*_i2c);
-        _cd_for_i2c = false;
-        if (power_connected()) gpio_pin_set_dt(&cd_pin, 0);
+        _inhibit_requested = false;
+        enter_high_impedance();
 }
 
 bool BQ25120a::charge_inhibited() {

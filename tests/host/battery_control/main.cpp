@@ -199,16 +199,32 @@ int main() {
     reset();usb_power=false;power_manager.configure_charger_for_startup();
     assert(!cd_high); // setup returns the battery-only interface to high-Z.
     std::puts("PASS: startup programs each profile and enables USB charging before gauge setup");
-    // Like 2.2.9, failed or ignored charger writes do not gate charge enable.
-    for(int mode=0;mode<3;mode++) {
-        reset();power_manager.last_charging_state=0;
-        if(mode==0)fail_write=5;
-        if(mode==1)drop_write=5;
-        if(mode==2)fail_read=5;
-        power_manager.charge_task();
-        assert(!cd_high && battery_update_pending);
+    // A non-ready charger state must not suppress retries after a partial setup.
+    for (int reg : {2,3,4,5,9}) {
+        for(int mode=0;mode<3;mode++) {
+            reset();regs[0]=0xc0;regs[2]=0x80;regs[3]=3;
+            power_manager.last_charging_state=0;
+            if(mode==0)fail_write=reg;
+            if(mode==1)drop_write=reg;
+            if(mode==2)fail_read=reg;
+            power_manager.charge_task();
+            assert(battery_controller.needs_setup() && battery_update_pending);
+            assert(cd_high==(reg==5 && mode!=2)); // Only confirmed excess voltage here.
+            fail_write=drop_write=fail_read=-1;
+            power_manager.charge_task();
+            assert(!battery_controller.needs_setup() && !cd_high);
+            assert(regs[2]==0 && regs[3]==0x94 && regs[4]==0x92 && regs[5]==0x78 && regs[9]==0x1a);
+        }
     }
-    std::puts("PASS: charger setup does not gate legacy charge enable on write or readback errors");
+    reset();regs[3]=0x98;drop_write=3;
+    power_manager.configure_charger_for_startup();
+    assert(cd_high && battery_controller.needs_setup());
+    fail_read=3;drop_write=-1;
+    power_manager.charge_task();
+    assert(cd_high && battery_controller.needs_setup());
+    fail_read=-1;power_manager.charge_task();
+    assert(!cd_high && !battery_controller.needs_setup());
+    std::puts("PASS: failed, dropped and unreadable profile writes retry and clear retained settings on USB");
     reset();configured();regs[0]=0xc0;regs[1]=0x20;
     power_manager.gauge_check_pending=true;
     fuel_gauge.voltage_valid=false;fuel_gauge.voltage_value=0;
@@ -257,8 +273,9 @@ int main() {
     std::puts("PASS: charger setup preserves temperature inhibition and reduced current until recovery");
     reset();configured();fuel_gauge.voltage_value=2.4f;
     power_manager.last_charging_state=0;drop_write=5;regs[5]=0x8c;
-    power_manager.charge_task();assert(!cd_high);
-    std::puts("PASS: legacy recovery re-enables charging after setup for each battery profile");
+    power_manager.charge_task();assert(cd_high);
+    drop_write=-1;power_manager.charge_task();assert(!cd_high && regs[5]==0x78);
+    std::puts("PASS: legacy low-voltage recovery retained with the selected battery profile");
     for (uint8_t initial : {uint8_t(0x7c),uint8_t(0xfd),uint8_t(0x64)}) {
         reset();regs[7]=initial;
         assert(battery_controller.configure_3v3_at_boot()==0);
