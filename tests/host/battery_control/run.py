@@ -21,6 +21,8 @@ with tempfile.TemporaryDirectory(prefix='oe-battery-control-') as temp:
     temp=Path(temp)
     (temp/'production_functions.inc').write_text('\n'.join([
         function('src/Battery/PowerManager.cpp','void PowerManager::configure_charger_for_startup()'),
+        function('src/Battery/PowerManager.cpp','int PowerManager::setup_gauge()'),
+        function('src/Battery/PowerManager.cpp','bool PowerManager::gauge_ready()'),
         function('src/Battery/PowerManager.cpp','bool PowerManager::check_battery()'),
         function('src/Battery/PowerManager.cpp','void PowerManager::power_good_callback('),
         function('src/Battery/PowerManager.cpp','void PowerManager::fuel_gauge_work_handler('),
@@ -31,13 +33,17 @@ with tempfile.TemporaryDirectory(prefix='oe-battery-control-') as temp:
         function('src/SensorManager/BMX160/BMX160.cpp','bool BMX160::detect()'),
     ]))
     binary=temp/'battery_control'
-    subprocess.run([os.environ.get('CXX','c++'),'-std=c++17','-pthread','-Wall','-Wextra',
+    compiler=[os.environ.get('CXX','c++'),'-std=c++17','-pthread','-Wall','-Wextra',
         '-I'+str(HERE/'stubs'),'-I'+str(temp),'-I'+str(ROOT/'src/Wire'),
         '-I'+str(ROOT/'src/Battery'),'-I'+str(ROOT/'include'),
-        str(ROOT/'src/Battery/BQ25120a.cpp'),str(ROOT/'src/Wire/TWIM.cpp'),
+        str(ROOT/'src/Wire/TWIM.cpp')]
+    subprocess.run(compiler+[str(ROOT/'src/Battery/BQ25120a.cpp'),
         '-x','c++',str(ROOT/'src/Battery/battery_profile.c'),str(HERE/'main.cpp'),
         '-o',str(binary)],check=True)
     subprocess.run([str(binary)],check=True,timeout=15)
+    gauge=temp/'gauge'
+    subprocess.run(compiler+[str(HERE/'gauge.cpp'),'-o',str(gauge)],check=True)
+    subprocess.run([str(gauge)],check=True,timeout=15)
     (temp/'bootloader_functions.inc').write_text('\n'.join([
         function('boards/teco/openearable_v2/mcuboot_hook.c', 'static int read_charger_ldo('),
         function('boards/teco/openearable_v2/mcuboot_hook.c', 'static void charger_watchdog_handler('),

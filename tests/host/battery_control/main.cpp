@@ -68,7 +68,11 @@ static int zbus_chan_pub(int *,battery_data *value,int) {
 struct battery_level_status {uint32_t flags=0,power_state=0;};
 struct bat_status {bool SYSDWN=false,CHGINH=false,BATTPRES=true,FC=false,FD=false;};
 struct gauge_status {bool edv1=false,edv2=false;};
+struct op_state {bool valid=true,CFG_UPDATE=false,INITCOMP=true;};
 struct PowerManager {
+    bool gauge_check_pending=false;
+    bool gauge_ready();
+    int setup_gauge();
     bool power_on=true,charging_disabled=false;
     battery_settings _battery_settings=battery_profile_for_imu(0x69)->settings;
     uint16_t last_charging_state=1;
@@ -105,10 +109,14 @@ struct Gauge {
     }
     float temperature(){return temperature_value;}
     bat_status battery_status(){return status;}
-    void setup(const battery_settings &) {
+    op_state state;
+    op_state operation_state(){return state;}
+    int setup_result=0;
+    int setup(const battery_settings &) {
         std::unique_lock<std::mutex> lock(signals);
         configuration_entered=true;cv.notify_all();
         if(block_configuration)cv.wait(lock,[]{return release_configuration;});
+        return setup_result;
     }
 } fuel_gauge;
 struct shell {};
@@ -278,6 +286,18 @@ int main() {
     pause_worker=false;block_configuration=false;
     assert(cmd_setup_fuel_gauge(nullptr,0,nullptr)==0 && reboots==2);
     std::puts("PASS: reboot releases the bus before draining other workers");
+    reset();configured();regs[0]=0x40;fuel_gauge.setup_result=-ETIMEDOUT;
+    assert(cmd_setup_fuel_gauge(nullptr,0,nullptr)==-ETIMEDOUT && reboots==2);
+    for(op_state state : {op_state{false,false,true}, {true,true,true}, {true,false,false}}) {
+        fuel_gauge.state=state;
+        power_manager.charge_task();
+        PowerManager::fuel_gauge_work_handler(nullptr);
+        assert(!published && power_manager.gauge_check_pending && battery_update_pending);
+    }
+    fuel_gauge.state={};fuel_gauge.temperature_value=46.0f;
+    PowerManager::fuel_gauge_work_handler(nullptr);
+    assert(published==1 && !power_manager.gauge_check_pending && cd_high);
+    std::puts("PASS: failed setup skips unavailable measurements and checks temperature on recovery");
     clock_us=300;BMX160 imu;assert(imu.detect());
     assert(clock_us>=10300 && imu._addr==0x69 && imu._standalone_bmi160);
     std::puts("PASS: a sensor requiring 10 ms POR is identified after rail startup");

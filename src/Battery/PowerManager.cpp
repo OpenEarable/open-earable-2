@@ -125,6 +125,10 @@ void PowerManager::fuel_gauge_work_handler(struct k_work * work) {
     int ret;
     battery_level_status status;
 
+    if (power_manager.gauge_check_pending) {
+        if (!power_manager.gauge_ready()) return;
+        power_manager.check_battery();
+    }
     msg.battery_level = fuel_gauge.state_of_charge();
 
     bat_status bat = fuel_gauge.battery_status();
@@ -286,6 +290,19 @@ void PowerManager::configure_charger_for_startup() {
     battery_controller.enable_charge();
 }
 
+int PowerManager::setup_gauge() {
+    const int ret = fuel_gauge.setup(_battery_settings);
+    gauge_check_pending = ret != 0;
+    if (ret) LOG_WRN("Fuel gauge setup failed (%d), deferring configuration until next boot", ret);
+    return ret;
+}
+
+bool PowerManager::gauge_ready() {
+    if (!gauge_check_pending) return true;
+    const op_state state = fuel_gauge.operation_state();
+    return state.valid && !state.CFG_UPDATE && state.INITCOMP;
+}
+
 int PowerManager::begin() {
     earable_state oe_state{};
 
@@ -386,6 +403,8 @@ int PowerManager::begin() {
         indicate_usb_power();
     }
 
+    bool gauge_setup_failed = false;
+    bool battery_condition;
     {
         TWIMLock battery_lock(I2C1);
         configure_charger_for_startup();
@@ -393,7 +412,7 @@ int PowerManager::begin() {
 
         // check setup
         op_state state = fuel_gauge.operation_state();
-        bool setup_fuel_gauge = state.SEC != BQ27220::SEALED;
+        bool setup_fuel_gauge = !state.valid || state.CFG_UPDATE || state.SEC != BQ27220::SEALED;
         // Grepow needs its profile programmed even when migrating an already
         // sealed gauge from a VARTA build.
         if (_imu_address == 0x69) {
@@ -406,13 +425,11 @@ int PowerManager::begin() {
     #endif
         // Finish the unseal/configuration sequence before charge_ctrl_delayable can read the gauge.
         if (setup_fuel_gauge) {
-            fuel_gauge.setup(_battery_settings);
+            gauge_setup_failed = setup_gauge() != 0;
         }
+        // Defer this check to the existing gauge worker while measurements are unavailable.
+        battery_condition = !gauge_ready() || check_battery();
     }
-
-    //k_timer_init(&charge_timer, charge_timer_handler, NULL);
-
-    bool battery_condition = check_battery();
 
     if (!battery_condition) LOG_WRN("Battery check failed.");
 
@@ -491,11 +508,12 @@ int PowerManager::begin() {
         //return ret;
     }
 
-    // Preserve the 2.3.2 gauge-capacity check and reconfiguration behavior.
-    float capacity = fuel_gauge.capacity();
-    if (std::fabs(capacity - _battery_settings.capacity) > 1e-4F) {
-        fuel_gauge.setup(_battery_settings);
-        set_error_led();
+    // A capacity mismatch must not retry a failed setup in the same boot.
+    if (!gauge_setup_failed) {
+        TWIMLock battery_lock(I2C1);
+        if (std::fabs(fuel_gauge.capacity() - _battery_settings.capacity) > 1e-4F) {
+            if (setup_gauge() == 0) set_error_led();
+        }
     }
 
 #ifdef CONFIG_BOOTLOADER_MCUBOOT
@@ -531,6 +549,7 @@ void PowerManager::set_error_led(int val) {
 
 bool PowerManager::check_battery() {
     TWIMLock battery_lock(I2C1);
+    gauge_check_pending = false;
     bool charging = battery_controller.power_connected();
 
     if (charging) {
@@ -775,7 +794,8 @@ int cmd_setup_fuel_gauge(const struct shell *shell, size_t argc, const char **ar
 
     TWIMLock battery_lock(I2C1);
     ARG_UNUSED(shell);
-    fuel_gauge.setup(power_manager._battery_settings);
+    const int ret = power_manager.setup_gauge();
+    if (ret) return ret;
     battery_lock.unlock();
     power_manager.reboot();
 
@@ -794,6 +814,7 @@ int cmd_battery_info(const struct shell *shell, size_t argc, const char **argv) 
                 (double)power_manager._battery_settings.u_term,
                 (double)power_manager._battery_settings.i_charge);
     shell_print(shell, "CD charging inhibit: %u", battery_controller.charge_inhibited());
+    if (!power_manager.gauge_ready()) return -EAGAIN;
     // Battery fuel gauge status
     bat_status status = fuel_gauge.battery_status();
     shell_print(shell, "Battery Status:");

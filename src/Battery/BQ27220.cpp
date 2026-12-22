@@ -70,6 +70,7 @@ bool BQ27220::readReg(uint8_t reg, uint8_t * buffer, uint16_t len) {
 
         ret = i2c_burst_read(_i2c->master, address, reg, buffer, len);
         if (ret) {
+                _io_error = true;
                 LOG_WRN("I2C read failed: %d\n", ret);
         }
 
@@ -91,6 +92,7 @@ void BQ27220::writeReg(uint8_t reg, uint8_t *buffer, uint16_t len) {
                 int ret = i2c_burst_write(_i2c->master, address, reg + i, buffer + i, 1);
                 last_i2c = micros();
                 if (ret) {
+                        _io_error = true;
                         LOG_WRN("I2C write failed: %d", ret);
                         break;
                 }
@@ -237,7 +239,7 @@ float  BQ27220::standby_current() {
 op_state BQ27220::operation_state() {
         op_state state;
         uint16_t status = 0;
-        (void)readReg(registers::OP_STAT, (uint8_t *) &status, sizeof(status));
+        state.valid = readReg(registers::OP_STAT, (uint8_t *) &status, sizeof(status));
         
         state.CALD = status & 0x01;
         state.SEC = (status >> 1) & 0x3;
@@ -274,42 +276,27 @@ void BQ27220::active_mode() {
 
 }*/
 
-void BQ27220::enter_config_update() {
-    //write_command(0x14); //0x13);
-    op_state state = operation_state();
-    if (state.CFG_UPDATE) {
-        LOG_WRN("Already in CONFIG UPDATE MODE.");
-        return;
-    }
-    write_command(CONFIG_UPDATE_ENTER);
-    k_msleep(1100);
-    do {
-        state = operation_state();
-        k_msleep(100);
-    }
-    while (!state.CFG_UPDATE);
-    LOG_INF("CONFIG UPDATE MODE entered.");
+int BQ27220::set_config_update(commands cmd) {
+        const bool enabled = cmd == CONFIG_UPDATE_ENTER;
+        if (enabled) {
+                const op_state state = operation_state();
+                if (!state.valid) return -EIO;
+                if (state.CFG_UPDATE) return 0;
+        }
 
-    //if (state.CFG_UPDATE) printk("CONFIG UPDATE MODE entered.\n");
-    //else printk("Failed to enter CONFIG UPDATE MODE.\n");
-}
+        _io_error = false;
+        write_command(cmd);
+        if (_io_error) return -EIO;
 
-void BQ27220::exit_config_update(bool init) {
-    op_state state = operation_state();
-    if (!state.CFG_UPDATE) {
-        LOG_WRN("Device is not in CONFIG UPDATE MODE.");
-        return;
-    }
-    if (init) write_command(CONFIG_UPDATE_EXIT);
-    else write_command(CONFIG_UPDATE_EXIT_NO_INIT);
-    k_msleep(1100);
-    do {
-        state = operation_state();
-        k_msleep(100);
-    } while (state.CFG_UPDATE);
-    LOG_INF("CONFIG UPDATE MODE exited.");
-    //if (!state.CFG_UPDATE) printk("CONFIG UPDATE MODE exited.\n");
-    //else printk("Failed to exit CONFIG UPDATE MODE.\n");
+        const int64_t deadline = k_uptime_get() + 5000;
+        // BQ27220 TRM 2.2.21 requires 2 s before the first entry status read.
+        k_msleep(enabled ? 2000 : 1100);
+        while (k_uptime_get() < deadline) {
+                const op_state state = operation_state();
+                if (state.valid && state.CFG_UPDATE == enabled) return 0;
+                k_msleep(100);
+        }
+        return -ETIMEDOUT;
 }
 
 void BQ27220::read_RAM(uint16_t ram_address, uint8_t * data, int len) {
@@ -319,11 +306,13 @@ void BQ27220::read_RAM(uint16_t ram_address, uint8_t * data, int len) {
 }
 
 int BQ27220::write_RAM(uint16_t ram_address, uint8_t * data, int len, bool check) {
+        if (_io_error) return -EIO;
         uint8_t check_sum=0;
         uint8_t data_len=0;
         uint8_t buf[len];
 
         writeReg(0x3E, (uint8_t *) &ram_address, sizeof(ram_address));
+        if (_io_error) return -EIO;
 
         k_usleep(BQ27220_RAM_TIMEOUT_US);
 
@@ -341,7 +330,9 @@ int BQ27220::write_RAM(uint16_t ram_address, uint8_t * data, int len, bool check
         my_check = (uint8_t)0xFF - my_check;
 
         writeReg(0x40, (uint8_t *) data, len);
+        if (_io_error) return -EIO;
         writeReg(0x60, (uint8_t *) &my_check, sizeof(my_check));
+        if (_io_error) return -EIO;
         writeReg(0x61, (uint8_t *) &data_len, sizeof(data_len));
 
         k_usleep(BQ27220_RAM_TIMEOUT_US);
@@ -373,7 +364,9 @@ int BQ27220::write_RAM(uint16_t ram_address, uint16_t val, bool check) {
         return write_RAM(ram_address, data, sizeof(val), check);
 }
 
-void BQ27220::setup(const battery_settings &_battery_settings, bool init) {
+int BQ27220::setup(const battery_settings &_battery_settings, bool init) {
+        TWIMLock lock(*_i2c);
+        _io_error = false;
         // unseal
         write_command(0x0414);
         k_msleep(100);
@@ -383,8 +376,10 @@ void BQ27220::setup(const battery_settings &_battery_settings, bool init) {
         // full access
         full_access();
 
-        enter_config_update();
-        //k_usleep(1000);
+        if (_io_error) return -EIO;
+        int ret = set_config_update(CONFIG_UPDATE_ENTER);
+        if (ret) return ret;
+        _io_error = false;
 
         //hibernate off (not supported by fuel gauge)
         //ret = write_RAM(0x9220, 0);
@@ -500,10 +495,16 @@ void BQ27220::setup(const battery_settings &_battery_settings, bool init) {
 
         (void)write_RAM(0x9272, 3700);
 
-        exit_config_update(init);
+        // Leave config mode even after a partial profile write. An unsealed
+        // gauge will be configured again on the next boot.
+        const bool profile_failed = _io_error;
+        ret = set_config_update(init ? CONFIG_UPDATE_EXIT : CONFIG_UPDATE_EXIT_NO_INIT);
+        if (ret) return ret;
+        if (profile_failed) return -EIO;
 
-        // put fuel gauge to sealed state
+        _io_error = false;
         write_command(SEAL);
+        return _io_error ? -EIO : 0;
 }
 
 int BQ27220::set_int_callback(gpio_callback_handler_t handler) {

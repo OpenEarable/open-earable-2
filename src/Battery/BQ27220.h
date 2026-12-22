@@ -32,6 +32,7 @@ struct bat_status {
 };
 
 struct op_state {
+        bool valid = false;
         bool CFG_UPDATE = false;
         bool BTPINT = false;
         bool SMTH = false;
@@ -137,11 +138,9 @@ public:
     op_state operation_state();
     gauge_status gauging_state();
     void write_command(commands command);
-    void enter_config_update();
-    void exit_config_update(bool init = true);
 
     void full_access();
-    void setup(const battery_settings &_battery_settings, bool init = true);
+    int setup(const battery_settings &_battery_settings, bool init = true);
 
     int set_wakeup_int();
 
@@ -158,6 +157,8 @@ private:
     int write_RAM(uint16_t ram_address, uint16_t val, bool check = false);
 
     void write_command(uint16_t cmd);
+    int set_config_update(commands cmd);
+    bool _io_error = false;
 
     int address = DT_REG_ADDR(DT_NODELABEL(bq27220));
 

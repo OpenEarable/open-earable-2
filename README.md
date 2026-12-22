@@ -220,12 +220,12 @@ voltage readback and gauge target. The selected profile remains fixed until
 reboot, so a later sensor initialization cannot raise the fallback voltage.
 As in 2.3.2, USB charging is enabled before gauge configuration, which can power
 the battery-side gauge when no cell is fitted. Charger enable is not gated on a
-successful fuel-gauge availability check. Gauge configuration waits for its
-mode transitions without a timeout, and an unresponsive gauge can therefore
-prevent startup from completing and leave charging enabled without reaching the
-startup voltage and temperature checks. The
-full-charge-capacity mismatch check can reconfigure the gauge and reset its
-learned capacity.
+successful fuel-gauge availability check. Each gauge configuration mode change
+has a 5-second timeout. After a setup failure, startup continues and charging
+can remain enabled. The existing battery worker runs the deferred voltage and
+temperature checks once the gauge reports normal operation. Automatic setup
+can run again on the next boot. The full-charge-capacity mismatch check can
+still reset learned capacity after a successful setup.
 As in 2.2.9, charger setup writes the profile without requiring register
 readback before enabling charging. I2C errors are logged, but do not prevent
 charge enable. A failed or ignored voltage write can leave an older charger
