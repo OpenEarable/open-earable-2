@@ -182,8 +182,8 @@ If you change build behavior, flashing scripts, repository structure, or public 
 
 ## Hardware detection and battery profiles
 
-Firmware 2.3.3 probes the IMU before configuring the charger or fuel gauge,
-including boots that remain in charging mode. A valid legacy IMU at `0x68`
+Firmware 2.3.6 probes the IMU to select a battery profile even on a
+charging-only boot. A valid legacy IMU at `0x68`
 selects the VARTA CP1454 A4X profile. The standalone BMI160 at `0x69` selects
 the Grepow GRP1454M1 profile for hardware 2.1.0. A failed probe or unexpected
 address selects a 4.2 V fallback; the stored UICR revision cannot enable 4.3 V.
@@ -194,17 +194,23 @@ address selects a 4.2 V fallback; the stored UICR revision cannot enable 4.3 V.
 | Standalone BMI160, `0x69` | 4.20 V | 111 mAh |
 | Identification failed | 4.20 V | 108 mAh |
 
-The VARTA profile requests 100 mA charging and a 0–45 °C startup range,
-with reduced current below 15 °C. Grepow
-requests 90 mA with a 0–45 °C startup range; the unidentified 4.2 V fallback
-requests 80 mA with the same temperature range. The BQ25120A rounds the
-temperature-derated 45 mA Grepow request down to 40 mA.
-At startup, all profiles inhibit charging below 2.5 V. As in 2.3.2, periodic
-charger setup can enable charging without rechecking the startup voltage or
-temperature limits, including below 2.5 V. The existing 10 mA
-precharge/termination setting is retained. This legacy recovery behavior does
-not implement VARTA's specified low-current, timed over-discharge procedure;
-the supplied Grepow pack specification does not define recovery below 3.0 V.
+The VARTA, Grepow and fallback profiles request 100, 90 and 80 mA respectively.
+All three use a 0–45 °C charging range and halve the current below 15 °C.
+Grepow also halves the current above 40 °C. The BQ25120A rounds a 45 mA
+request down to 40 mA. Once a temperature or gauge charge inhibit is active,
+charger setup preserves it until both readings permit charging again.
+
+**Hardware review required before unattended deep-discharge recovery.**
+The 2.5 V startup check can briefly inhibit charging. The first charger
+update can still re-enable it below 2.5 V. This is inherited behavior.
+[VARTA's CoinPower precautions](https://www.varta-ag.com/fileadmin/varta/industry/downloads/products/lithium-ion-cells/Handling-Precautions-and-Prohibitions_LiIon.pdf#page=4)
+prohibit recharging a cell that has dropped below 2.0 V. Overdischarged cells
+require timed precharge at 0.01–0.07 C and cutoff if the voltage fails to
+reach about 3 V within 15–30 minutes. The shared 10 mA precharge/termination
+setting exceeds 0.07 C for the [CP1454 A4X](https://www.elektronik.ropla.eu/pdf/stock/vmb/cp1454_a4.pdf#page=1).
+The supplied Grepow pack specification does not define recovery below 3.0 V.
+Verify cell protection, current and timeout behavior with a battery simulator
+and confirm the procedure with each cell supplier before relying on recovery.
 
 The Grepow limits come from the manufacturer's GRP1454M1 1C pack design
 guideline dated 2026-07-16. Its 111 mA discharge limit is separate from the
@@ -230,20 +236,25 @@ times, 20 ms apart. If this fails, USB charging can proceed with the LED off.
 The charging loop retries once per second while USB power is present. The LED
 and SD card wait for successful rail configuration.
 
-If a charger interrupt cannot be configured, startup continues. USB changes
-or button events may then go undetected. USB can supply the battery-side
+If the power-good interrupt is unavailable, the running application polls USB
+once per second. A failed charger INT interrupt can still cause missed button
+events. USB can supply the battery-side
 gauge even when no cell is fitted. Each gauge configuration mode change
 has a 5-second timeout. After a setup failure, startup continues and charging
 can remain enabled. The existing battery worker runs the deferred voltage and
 temperature checks once the gauge reports normal operation. Automatic setup
 can run again on the next boot. The full-charge-capacity mismatch check can
 still reset learned capacity after a successful setup.
-As in 2.2.9, charger setup writes the profile without requiring register
-readback before enabling charging. I2C errors are logged, but do not prevent
-charge enable. A failed or ignored voltage write can leave an older charger
-voltage setting in effect, including 4.3 V for a 4.2 V battery. After the gauge's
-charge-inhibit flag clears, subsequent gauge updates re-enable charging without
-rechecking the startup voltage or temperature limits. Manual gauge setup
+
+Charger setup clears retained CE and HZ_MODE disable bits and reads back the
+programmed profile. A failed transfer or mismatched register schedules a retry
+on USB. A confirmed excess charge voltage, current or precharge setting holds
+CD high until the profile is confirmed. An unreadable register alone does
+not inhibit charging. A retained setting can therefore remain active during
+early startup or a bus outage. A failed gauge voltage read is retried without
+treating it as a 0 V measurement.
+
+Manual gauge setup
 serializes the complete configuration against battery workers and diagnostic
 reads; it cannot overlap a charging decision. IMU detection waits 10 ms for
 sensor power-on reset after the rail has settled.
@@ -259,14 +270,16 @@ Battery states will overwrite LED connection states. All LED states can be manua
 
 | LED State         | Description                                                                 |
 |------------------|-----------------------------------------------------------------------------|
-| 🟥 Red - Solid      | > 20 seconds = battery fault or deep discharge*                       |
+| 🟥 Red - Solid      | Charging inhibited or a charger fault is present*                       |
 | 🔴 Red - Pulsing    | Pre-charge phase or system-down voltage not yet cleared                     |
 | 🟧 Orange - Solid   | Power connected, but charging current is not verified or not at desired level |
 | 🟠 Orange - Pulsing | At least 80% of the target charging current is reached                      |
 | 🟢 Green - Pulsing  | Trickle charge; final voltage (constant voltage) reached. Can be disabled via config |
 | 🟩 Green - Solid    | Fully charged                                                               |
 
-*If your OpenEarable goes into deep discharge (solid red) after pre-charge (red pulse), you can unplug the OpenEarable and plug it in again. This should recover the device.
+*A persistent red LED needs diagnosis. The [charger safety timer](https://www.ti.com/lit/ds/symlink/bq25120a.pdf#page=25)
+can stop charging if precharge takes too long. Avoid repeated reconnects to
+clear a fault. Check the cell and charger before resuming use.
 
 
 ### Discharging States
