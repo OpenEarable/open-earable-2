@@ -343,7 +343,7 @@ int main() {
     std::puts("PASS: 3.3 V retries preserve charging and leave a working rail alone");
     reset();configured();regs[0]=0x40;fuel_gauge.status.CHGINH=true;
     PowerManager::fuel_gauge_work_handler(nullptr);
-    assert(cd_high && power_manager.charging_disabled);
+    assert(cd_high && power_manager.charging_disabled && published_msg.charging_state==FAULT);
     power_manager.last_charging_state=0;power_manager.charge_task();
     assert(cd_high);
     fuel_gauge.status.CHGINH=false;fuel_gauge.status.valid=false;
@@ -360,6 +360,19 @@ int main() {
     assert(!cd_high && !power_manager.charging_disabled);
     std::puts("PASS: CHGINH remains effective until valid status and temperature allow automatic recovery");
 
+    reset();configured();
+    PowerManager::fuel_gauge_work_handler(nullptr);
+    assert(published_msg.charging_state==POWER_CONNECTED);
+    fail_read=0;PowerManager::fuel_gauge_work_handler(nullptr);
+    assert(published_msg.charging_state==POWER_CONNECTED);
+    fail_read=-1;regs[0]=0xc0;regs[1]=0x20;
+    PowerManager::fuel_gauge_work_handler(nullptr);
+    assert(published_msg.charging_state==PRECHARGING);
+    regs[0]=0xc8; // Timer expired with BAT_UVLO still asserted.
+    PowerManager::fuel_gauge_work_handler(nullptr);
+    assert(published_msg.charging_state==FAULT);
+    std::puts("PASS: pending USB power remains visible and a timer fault overrides stale precharge current");
+
     reset();configured();regs[0]=0x40;
     PowerManager::fuel_gauge_work_handler(nullptr);
     assert(published_msg.charging_state==CHARGING && published_msg.battery_level==70);
@@ -368,12 +381,12 @@ int main() {
     fail_read=-1;usb_power=false; // Leave the old hardware status at charging.
     PowerManager::power_good_callback(nullptr,nullptr,0);
     PowerManager::fuel_gauge_work_handler(nullptr);
-    assert(charge_cancellations==1 && published_msg.charging_state==CHARGING);
+    assert(charge_cancellations==1 && published_msg.charging_state==DISCHARGING);
     usb_power=true;regs[0]=0x40;
     PowerManager::power_good_callback(nullptr,nullptr,0);
     power_manager.charge_task();PowerManager::fuel_gauge_work_handler(nullptr);
     assert(!cd_high && published_msg.charging_state==CHARGING);
-    std::puts("PASS: legacy status follows the charger register after unplug; reconnect resumes after a transient error");
+    std::puts("PASS: unplug clears stale charging status and reconnect resumes after a transient error");
 
     reset();configured();pause_worker=true;block_configuration=true;
     std::thread old_worker([]{assert(power_manager.check_battery());});

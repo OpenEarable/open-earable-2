@@ -163,11 +163,20 @@ void PowerManager::fuel_gauge_work_handler(struct k_work * work) {
 
     battery_controller.exit_high_impedance();
 
-    uint16_t charging_state = battery_controller.read_charging_state() >> 6;
+    const uint8_t control = battery_controller.read_charging_state();
+    const bool connected = battery_controller.power_connected();
+    uint8_t charging_state = control >> 6;
+    if (!connected && (charging_state == 1 || charging_state == 2)) charging_state = 0;
     gauge_status gs;
 
     switch (charging_state) {
         case 0:
+            // Ready and a failed register read both look like zero. Keep the
+            // USB indication until the charger confirms a more specific state.
+            if (connected) {
+                msg.charging_state = POWER_CONNECTED;
+                break;
+            }
             LOG_INF("charging state: discharge");
             msg.charging_state = DISCHARGING;
 
@@ -230,7 +239,7 @@ void PowerManager::fuel_gauge_work_handler(struct k_work * work) {
 
             // cleared after read
             if (fault & (1 << 4)) {
-                LOG_WRN("Input over voltage.");
+                LOG_WRN("Battery overcurrent.");
             }
 
             // as long as fault exists
@@ -249,7 +258,7 @@ void PowerManager::fuel_gauge_work_handler(struct k_work * work) {
 
             // as long as fault exists
             if (fault & (1 << 7)) {
-                LOG_WRN("Battery over voltage");
+                LOG_WRN("Input overvoltage.");
             }
 
             uint8_t ts_fault = battery_controller.read_ts_fault();
@@ -273,6 +282,10 @@ void PowerManager::fuel_gauge_work_handler(struct k_work * work) {
 
     battery_controller.enter_high_impedance();
 
+    // A previous current sample can outlive an inhibit or a safety timer fault.
+    if (connected && (battery_controller.charge_inhibited() || (control & BIT(3)))) {
+        msg.charging_state = FAULT;
+    }
     power_manager.last_charging_msg_state = msg.charging_state;
     
     // Adjust interval based on state
@@ -620,7 +633,7 @@ void PowerManager::get_battery_status(battery_level_status &status) {
     // charging state
     if (battery_controller.power_connected())  {
         status.power_state |= (0x1 << 1); // external source wired (wireless = 3-4),
-        if (charging_state == 0x1) {
+        if (charging_state == 0x1 && !battery_controller.charge_inhibited()) {
             status.power_state |= (0x1 << 5); // charging
             status.power_state |= (0x1 << 9); // const current
         }
