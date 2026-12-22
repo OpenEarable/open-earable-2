@@ -41,6 +41,7 @@ int BQ25120a::begin() {
         }
 
         ret = gpio_pin_interrupt_configure_dt(&pg_pin, GPIO_INT_EDGE_BOTH);
+        _pg_irq_ready = ret == 0;
         if (ret != 0) {
                 LOG_WRN("PG interrupt unavailable (%d), continuing charger setup", ret);
         }
@@ -485,6 +486,7 @@ button_state BQ25120a::read_button_state() {
 }
 
 int BQ25120a::set_power_connect_callback(gpio_callback_handler_t handler) {
+    if (!_pg_irq_ready) return -ENOTSUP;
     gpio_init_callback(&power_connect_cb_data, handler, power_connect_cb_data.pin_mask | BIT(pg_pin.pin));
     return gpio_add_callback(pg_pin.port, &power_connect_cb_data);
 }

@@ -50,7 +50,8 @@ private:
     void update_charge_temperature(const bat_status &bat);
     bool reduced_current = false;
     bool charging_disabled = false;
-    uint16_t last_charging_state = 0;
+    std::atomic<uint16_t> last_charging_state{0};
+    std::atomic<bool> poll_usb{false};
 
     enum charging_state last_charging_msg_state = DISCHARGING;
 

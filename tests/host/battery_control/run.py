@@ -27,6 +27,7 @@ with tempfile.TemporaryDirectory(prefix='oe-battery-control-') as temp:
         function('src/Battery/PowerManager.cpp','void PowerManager::update_charge_temperature('),
         function('src/Battery/PowerManager.cpp','bool PowerManager::check_battery()'),
         function('src/Battery/PowerManager.cpp','void PowerManager::power_good_callback('),
+        function('src/Battery/PowerManager.cpp','void PowerManager::charge_ctrl_work_handler('),
         function('src/Battery/PowerManager.cpp','void PowerManager::fuel_gauge_work_handler('),
         function('src/Battery/PowerManager.cpp','void PowerManager::charge_task()'),
         function('src/Battery/PowerManager.cpp','void PowerManager::get_battery_status('),

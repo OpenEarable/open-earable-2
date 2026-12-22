@@ -96,6 +96,7 @@ private:
     bool _retry_setup = false;
     bool _profile_exceeded = false;
     bool _pins_ready = false;
+    bool _pg_irq_ready = false;
     bool _inhibit_requested = false;
     bool readReg(uint8_t reg, uint8_t * buffer, uint16_t len);
     void writeReg(uint8_t reg, uint8_t * buffer, uint16_t len);

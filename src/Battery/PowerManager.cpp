@@ -80,7 +80,7 @@ void PowerManager::power_good_callback(const struct device *dev, struct gpio_cal
 
     if (power_good) {
         power_manager.last_charging_state = 0;
-        k_work_schedule(&charge_ctrl_delayable, K_NO_WAIT);
+        k_work_reschedule(&charge_ctrl_delayable, K_NO_WAIT);
     } else {
         k_work_cancel_delayable(&charge_ctrl_delayable);
         if (!power_manager.power_on) k_work_reschedule(&power_manager.power_down_work, K_NO_WAIT);
@@ -93,10 +93,19 @@ void PowerManager::power_down_work_handler(struct k_work * work) {
 }
 
 void PowerManager::charge_ctrl_work_handler(struct k_work * work) {
-	ARG_UNUSED(work);
-	power_manager.charge_task();
-    // Schedule next execution
-    k_work_schedule(&charge_ctrl_delayable, power_manager.chrg_interval);
+    ARG_UNUSED(work);
+    if (battery_controller.power_connected()) power_manager.charge_task();
+
+    // Unplug may race an in-flight transaction. Do not keep accessing the
+    // charger on battery power. Poll just PG if its interrupt is unavailable.
+    if (power_manager.poll_usb) {
+        if (!battery_controller.power_connected() && power_manager.last_charging_state.exchange(0) != 0) {
+            k_work_submit(&fuel_gauge_work);
+        }
+        k_work_schedule(&charge_ctrl_delayable, K_SECONDS(1));
+    } else if (battery_controller.power_connected()) {
+        k_work_schedule(&charge_ctrl_delayable, power_manager.chrg_interval);
+    }
 }
 
 void PowerManager::battery_controller_work_handler(struct k_work * work) {
@@ -470,7 +479,13 @@ int PowerManager::begin() {
     //TODO: check power on condition
     // either not charging and edv1 or charging and edv0 and temperature
     
-    battery_controller.set_power_connect_callback(power_good_callback);
+    if (battery_controller.set_power_connect_callback(power_good_callback) != 0) {
+        poll_usb = true;
+        k_work_reschedule(&charge_ctrl_delayable, K_NO_WAIT);
+    } else if (charging != battery_controller.power_connected()) {
+        // Catch a cable change between the startup sample and callback registration.
+        power_good_callback(nullptr, nullptr, 0);
+    }
     fuel_gauge.set_int_callback(fuel_gauge_callback);
     //battery_controller.set_int_callback(battery_controller_callback);
 
@@ -791,15 +806,17 @@ void PowerManager::charge_task() {
 
     //LOG_INF("Charger Watchdog ...................");
 
-    if (last_charging_state == 0 || battery_controller.needs_setup()) {
+    // A concurrent USB reconnect must survive until the next charger update.
+    if (last_charging_state.exchange(charging_state) == 0 || battery_controller.needs_setup()) {
         LOG_INF("Setting up charge controller ........");
         battery_controller.setup(_battery_settings, reduced_current);
         if (!charging_disabled) battery_controller.enable_charge();
     }
 
+    if (battery_controller.needs_setup()) {
+        chrg_interval = K_SECONDS(CONFIG_BATTERY_CHARGE_CONTROLLER_FAST_INTERVAL_SECONDS);
+    }
     k_work_submit(&fuel_gauge_work);
-
-    last_charging_state = charging_state;
 }
 
 int cmd_setup_fuel_gauge(const struct shell *shell, size_t argc, const char **argv) {

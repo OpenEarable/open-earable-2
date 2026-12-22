@@ -54,9 +54,9 @@ struct k_work_delayable {};
 #define CONFIG_BATTERY_CHARGE_CONTROLLER_FAST_INTERVAL_SECONDS 1
 #define CONFIG_BATTERY_CHARGE_CONTROLLER_NORMAL_INTERVAL_SECONDS 10
 static bool battery_update_pending=false;
-static int shutdown_requests=0,charge_cancellations=0;
+static int shutdown_requests=0,charge_cancellations=0,scheduled_delay=-1;
 static int k_work_submit(k_work *) {battery_update_pending=true;return 0;}
-static int k_work_schedule(k_work_delayable *,int) {return 0;}
+static int k_work_schedule(k_work_delayable *,int delay) {scheduled_delay=delay;return 0;}
 static int k_work_reschedule(k_work_delayable *,int) {shutdown_requests++;return 0;}
 static int k_work_cancel_delayable(k_work_delayable *) {charge_cancellations++;return 0;}
 enum charging_state {DISCHARGING,BATTERY_LOW,BATTERY_CRITICAL,POWER_CONNECTED,
@@ -83,12 +83,14 @@ struct PowerManager {
     bool reduced_current = false;
     bool charging_disabled=false;
     battery_settings _battery_settings=battery_profile_for_imu(0x69)->settings;
-    uint16_t last_charging_state=1;
+    std::atomic<uint16_t> last_charging_state{1};
+    std::atomic<bool> poll_usb{false};
     charging_state last_charging_msg_state=DISCHARGING;
     int chrg_interval=10;
     static k_work fuel_gauge_work;
     static k_work_delayable charge_ctrl_delayable,power_down_work;
     static void power_good_callback(const device *,gpio_callback *,uint32_t);
+    static void charge_ctrl_work_handler(k_work *);
     static void fuel_gauge_work_handler(k_work *);
     void charge_task();
     void configure_charger_for_startup();
@@ -152,6 +154,7 @@ static void reset() {
     fuel_gauge.voltage_valid=fuel_gauge.temperature_valid=true;
     power_manager.rail_ready=false;ldo_reads=0;
     power_manager.last_charging_state=1;
+    power_manager.poll_usb=false;scheduled_delay=-1;
     power_manager._battery_settings=battery_profile_for_imu(0x69)->settings;
     fuel_gauge.level=70;fuel_gauge.voltage_value=3.8f;fuel_gauge.temperature_value=25.0f;
     fuel_gauge.status={};fuel_gauge.gauge={};
@@ -165,12 +168,26 @@ int main() {
     for (unsigned pin : {pg_gpios,int_gpios}) {
         fail_irq_pin=pin;
         reset();
+        assert((battery_controller.set_power_connect_callback(PowerManager::power_good_callback)!=0)==(pin==pg_gpios));
         battery_controller.exit_high_impedance();
         assert(!cd_high && battery_controller.configure_3v3_at_boot()==0);
         power_manager.configure_charger_for_startup();
         assert(!cd_high && regs[5]==0x78);
     }
     fail_irq_pin=0;
+    reset();usb_power=false;
+    PowerManager::charge_ctrl_work_handler(nullptr);
+    assert(scheduled_delay==-1 && !battery_update_pending);
+    power_manager.poll_usb=true;
+    PowerManager::charge_ctrl_work_handler(nullptr);
+    assert(scheduled_delay==1 && power_manager.last_charging_state==0);
+    battery_update_pending=false;regs[3]=3;
+    PowerManager::charge_ctrl_work_handler(nullptr);
+    assert(!battery_update_pending && regs[3]==3);
+    usb_power=true;regs[0]=0xc0;
+    PowerManager::charge_ctrl_work_handler(nullptr);
+    assert(!cd_high && regs[3]==0x94 && battery_update_pending);
+    std::puts("PASS: missing PG interrupt falls back to USB polling and restores setup on insertion");
     reset();usb_power=false;
     battery_controller.exit_high_impedance();
     assert(cd_high);
