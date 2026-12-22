@@ -1,4 +1,5 @@
 #include "BQ27220.h"
+#include "BatteryLock.h"
 #include <errno.h>
 
 #include "openearable_common.h"
@@ -6,6 +7,7 @@
 #include <zephyr/logging/log.h>
 LOG_MODULE_REGISTER(bq27220, LOG_LEVEL_DBG);
 
+K_MUTEX_DEFINE(battery_mutex);
 BQ27220 fuel_gauge(&I2C1);
 
 BQ27220::BQ27220(TWIM * i2c) : _i2c(i2c) {
@@ -79,8 +81,8 @@ bool BQ27220::readReg(uint8_t reg, uint8_t * buffer, uint16_t len) {
         return (ret == 0);
 }
 
-void BQ27220::writeReg(uint8_t reg, uint8_t *buffer, uint16_t len) {
-        _i2c->aquire();
+int BQ27220::writeReg(uint8_t reg, uint8_t *buffer, uint16_t len) {
+        TWIMLock lock(*_i2c);
         // TI requires individual one-byte write packets above 100 kHz.
         // Keep the complete command serialized and space every packet.
         for (uint16_t i = 0; i < len; ++i) {
@@ -92,10 +94,10 @@ void BQ27220::writeReg(uint8_t reg, uint8_t *buffer, uint16_t len) {
                 last_i2c = micros();
                 if (ret) {
                         LOG_WRN("I2C write failed: %d", ret);
-                        break;
+                        return -EIO;
                 }
         }
-        _i2c->release();
+        return 0;
 }
 
 bat_status BQ27220::battery_status() {
@@ -125,7 +127,7 @@ bat_status BQ27220::battery_status() {
 gauge_status BQ27220::gauging_state() {
         gauge_status status;
 
-        uint16_t state;
+        uint16_t state = 0;
 
         uint16_t command = GAUGING_STATUS;
         writeReg(0x3E, (uint8_t *) &command, sizeof(command));
@@ -174,6 +176,7 @@ float BQ27220::time_to_empty() {
 }
 
 float BQ27220::state_of_charge() {
+        BatteryLock lock; // Also read directly by the BLE battery service.
         uint16_t soc = 0;
         (void)readReg(registers::SOC, (uint8_t *) &soc, sizeof(soc));
         return soc;
@@ -234,10 +237,9 @@ float  BQ27220::standby_current() {
         return mA;
 }
 
-op_state BQ27220::operation_state() {
-        op_state state;
+int BQ27220::operation_state(op_state &state) {
         uint16_t status = 0;
-        (void)readReg(registers::OP_STAT, (uint8_t *) &status, sizeof(status));
+        if (!readReg(registers::OP_STAT, (uint8_t *) &status, sizeof(status))) return -EIO;
         
         state.CALD = status & 0x01;
         state.SEC = (status >> 1) & 0x3;
@@ -248,68 +250,35 @@ op_state BQ27220::operation_state() {
         state.BTPINT = status & 0x80;
         state.CFG_UPDATE = status & 0x400;
 
-        return state;
+        return 0;
 }
 
-void BQ27220::write_command(BQ27220::commands cmd) {
-    writeReg(registers::CTRL, (uint8_t *) &cmd, sizeof(cmd));
+int BQ27220::write_command(uint16_t cmd) {
+    return writeReg(registers::CTRL, (uint8_t *)&cmd, sizeof(cmd));
 }
 
-void BQ27220::write_command(uint16_t cmd) {
-    writeReg(registers::CTRL, (uint8_t *) &cmd, sizeof(cmd));
-}
+int BQ27220::set_config_update(bool enabled, bool init) {
+    op_state state;
+    if (operation_state(state)) return -EIO;
+    // A previous attempt may already have entered configuration mode.
+    if (state.CFG_UPDATE == enabled) return enabled ? 0 : -EIO;
 
-void BQ27220::full_access() {
-        write_command(0xffff);
-        k_msleep(100);
-        write_command(0xffff);
-        k_msleep(100);
-}
+    const auto command = enabled ? CONFIG_UPDATE_ENTER :
+        (init ? CONFIG_UPDATE_EXIT : CONFIG_UPDATE_EXIT_NO_INIT);
+    const int64_t deadline = k_uptime_get() + 5000;
+    if (write_command(command)) return -EIO;
 
-/*void BQ27220::sleep_mode() {
-
-}
-
-void BQ27220::active_mode() {
-
-}*/
-
-void BQ27220::enter_config_update() {
-    //write_command(0x14); //0x13);
-    op_state state = operation_state();
-    if (state.CFG_UPDATE) {
-        LOG_WRN("Already in CONFIG UPDATE MODE.");
-        return;
-    }
-    write_command(CONFIG_UPDATE_ENTER);
+    // Include the gauge's settling time in the deadline. The bus is free
+    // between individual transfers, including during both sleeps.
     k_msleep(1100);
-    do {
-        state = operation_state();
-        k_msleep(100);
+    while (k_uptime_get() < deadline) {
+        if (operation_state(state)) return -EIO;
+        if (state.CFG_UPDATE == enabled) return 0;
+        const int64_t remaining = deadline - k_uptime_get();
+        if (remaining > 0) k_msleep(remaining < 100 ? (int)remaining : 100);
     }
-    while (!state.CFG_UPDATE);
-    LOG_INF("CONFIG UPDATE MODE entered.");
-
-    //if (state.CFG_UPDATE) printk("CONFIG UPDATE MODE entered.\n");
-    //else printk("Failed to enter CONFIG UPDATE MODE.\n");
-}
-
-void BQ27220::exit_config_update(bool init) {
-    op_state state = operation_state();
-    if (!state.CFG_UPDATE) {
-        LOG_WRN("Device is not in CONFIG UPDATE MODE.");
-        return;
-    }
-    if (init) write_command(CONFIG_UPDATE_EXIT);
-    else write_command(CONFIG_UPDATE_EXIT_NO_INIT);
-    k_msleep(1100);
-    do {
-        state = operation_state();
-        k_msleep(100);
-    } while (state.CFG_UPDATE);
-    LOG_INF("CONFIG UPDATE MODE exited.");
-    //if (!state.CFG_UPDATE) printk("CONFIG UPDATE MODE exited.\n");
-    //else printk("Failed to exit CONFIG UPDATE MODE.\n");
+    LOG_ERR("Gauge timed out waiting for CFG_UPDATE=%d", enabled);
+    return -ETIMEDOUT;
 }
 
 void BQ27220::read_RAM(uint16_t ram_address, uint8_t * data, int len) {
@@ -323,7 +292,7 @@ int BQ27220::write_RAM(uint16_t ram_address, uint8_t * data, int len, bool check
         uint8_t data_len=0;
         uint8_t buf[len];
 
-        writeReg(0x3E, (uint8_t *) &ram_address, sizeof(ram_address));
+        if (writeReg(0x3E, (uint8_t *)&ram_address, sizeof(ram_address))) return -EIO;
 
         k_usleep(BQ27220_RAM_TIMEOUT_US);
 
@@ -340,9 +309,9 @@ int BQ27220::write_RAM(uint16_t ram_address, uint8_t * data, int len, bool check
 
         my_check = (uint8_t)0xFF - my_check;
 
-        writeReg(0x40, (uint8_t *) data, len);
-        writeReg(0x60, (uint8_t *) &my_check, sizeof(my_check));
-        writeReg(0x61, (uint8_t *) &data_len, sizeof(data_len));
+        if (writeReg(0x40, data, len) ||
+            writeReg(0x60, &my_check, sizeof(my_check)) ||
+            writeReg(0x61, &data_len, sizeof(data_len))) return -EIO;
 
         k_usleep(BQ27220_RAM_TIMEOUT_US);
         
@@ -373,46 +342,50 @@ int BQ27220::write_RAM(uint16_t ram_address, uint16_t val, bool check) {
         return write_RAM(ram_address, data, sizeof(val), check);
 }
 
-void BQ27220::setup(const battery_settings &_battery_settings, bool init) {
-        // unseal
-        write_command(0x0414);
-        k_msleep(100);
-        write_command(0x3672);
-        k_msleep(100);
-        
-        // full access
-        full_access();
+int BQ27220::setup(const battery_settings &_battery_settings, bool init) {
+        // Unseal and request full access on every attempt, including retries.
+        const uint16_t access_sequence[] = {0x0414, 0x3672, 0xffff, 0xffff};
+        for (const uint16_t command : access_sequence) {
+                if (write_command(command)) return -EIO;
+                k_msleep(100);
+        }
 
-        enter_config_update();
-        //k_usleep(1000);
+        int ret = set_config_update(true, init);
+        if (ret) return ret;
 
-        //hibernate off (not supported by fuel gauge)
-        //ret = write_RAM(0x9220, 0);
+        const int profile_result = write_profile(_battery_settings);
+        // Do not strand the gauge in configuration mode after a failed write.
+        ret = set_config_update(false, init);
+        if (ret) return ret;
+        if (profile_result) return profile_result;
+        return write_command(SEAL);
+}
 
+int BQ27220::write_profile(const battery_settings &_battery_settings) {
         // design and full charge capacity
-        (void)write_RAM(0x929F, _battery_settings.capacity);
-        (void)write_RAM(0x929D, _battery_settings.capacity); //130
+        if (write_RAM(0x929F, _battery_settings.capacity)) return -EIO;
+        if (write_RAM(0x929D, _battery_settings.capacity)) return -EIO; //130
         // near full
-        (void)write_RAM(0x926B, 5);
+        if (write_RAM(0x926B, 5)) return -EIO;
 
-        (void)write_RAM(0x91F5, _battery_settings.temp_min * 10);
-        (void)write_RAM(0x91F7, _battery_settings.temp_max * 10);
+        if (write_RAM(0x91F5, _battery_settings.temp_min * 10)) return -EIO;
+        if (write_RAM(0x91F7, _battery_settings.temp_max * 10)) return -EIO;
 
         // charge current
-        (void)write_RAM(0x91FB, _battery_settings.i_charge);
+        if (write_RAM(0x91FB, _battery_settings.i_charge)) return -EIO;
 
         // charge voltage
-        (void)write_RAM(0x91FD, _battery_settings.u_term * 1000);
+        if (write_RAM(0x91FD, _battery_settings.u_term * 1000)) return -EIO;
 
         // taper current
-        (void)write_RAM(0x9201, _battery_settings.i_term);
+        if (write_RAM(0x9201, _battery_settings.i_term)) return -EIO;
 
         // experimental: min taper capacity
-        (void)write_RAM(0x9203, 4); // standard: 25
+        if (write_RAM(0x9203, 4)) return -EIO; // standard: 25
 
         // deadband
         uint8_t val = 1;
-        (void)write_RAM(0x91DE, &val, sizeof(uint8_t));
+        if (write_RAM(0x91DE, &val, sizeof(uint8_t))) return -EIO;
         
         // deadband CC (verursacht Probleme, rm zählt zu schnell?)
         /*val = 5;
@@ -420,20 +393,20 @@ void BQ27220::setup(const battery_settings &_battery_settings, bool init) {
         */
         
         // sleep current
-        (void)write_RAM(0x9217, 1);
+        if (write_RAM(0x9217, 1)) return -EIO;
 
         // Reduce SLEEP-mode sampling from the 20 s defaults to save off-state power.
         // Sleep Voltage Time (0x921E, also temperature) and Sleep Current Time
         // (0x921F) are adjacent one-byte intervals in seconds.
         uint8_t sleep_intervals[] = {60, 60};
-        (void)write_RAM(0x921E, sleep_intervals, sizeof(sleep_intervals));
+        if (write_RAM(0x921E, sleep_intervals, sizeof(sleep_intervals))) return -EIO;
 
         // dischage current trd
-        (void)write_RAM(0x9228, 2);
+        if (write_RAM(0x9228, 2)) return -EIO;
         // charge current trd
-        (void)write_RAM(0x922A, 2);
+        if (write_RAM(0x922A, 2)) return -EIO;
         // quit current
-        (void)write_RAM(0x922C, 1);
+        if (write_RAM(0x922C, 1)) return -EIO;
 
         //dod  0%: 4287
         //dod 10%: 4125
@@ -455,29 +428,29 @@ void BQ27220::setup(const battery_settings &_battery_settings, bool init) {
         //dod: 103.25%: 3089
 
         // sysDown set Voltage
-        (void)write_RAM(0x9240, _battery_settings.u_vlo * 1000 + CONFIG_BATTERY_SYSDOWN_SET_OFFSET);
+        if (write_RAM(0x9240, _battery_settings.u_vlo * 1000 + CONFIG_BATTERY_SYSDOWN_SET_OFFSET)) return -EIO;
 
         // sysDown clear Voltage
-        (void)write_RAM(0x9243, _battery_settings.u_vlo * 1000 + CONFIG_BATTERY_SYSDOWN_SET_OFFSET + CONFIG_BATTERY_SYSDOWN_HYSTERESIS);
+        if (write_RAM(0x9243, _battery_settings.u_vlo * 1000 + CONFIG_BATTERY_SYSDOWN_SET_OFFSET + CONFIG_BATTERY_SYSDOWN_HYSTERESIS)) return -EIO;
 
         // FD set
-        (void)write_RAM(0x9282, _battery_settings.u_vlo * 1000 + CONFIG_BATTERY_FD_SET_OFFSET);
+        if (write_RAM(0x9282, _battery_settings.u_vlo * 1000 + CONFIG_BATTERY_FD_SET_OFFSET)) return -EIO;
 
         // FD clear
-        (void)write_RAM(0x9284, _battery_settings.u_vlo * 1000 + CONFIG_BATTERY_FD_SET_OFFSET + CONFIG_BATTERY_FD_HYSTERESIS);
+        if (write_RAM(0x9284, _battery_settings.u_vlo * 1000 + CONFIG_BATTERY_FD_SET_OFFSET + CONFIG_BATTERY_FD_HYSTERESIS)) return -EIO;
 
         // FC Voltage
-        (void)write_RAM(0x9288, _battery_settings.u_term * 1000 - CONFIG_BATTERY_FC_VOLTAGE_OFFSET);
+        if (write_RAM(0x9288, _battery_settings.u_term * 1000 - CONFIG_BATTERY_FC_VOLTAGE_OFFSET)) return -EIO;
 
         // Electonic Load in 3µA steps
-        (void)write_RAM(0x9269, 6); // 18 µA
+        if (write_RAM(0x9269, 6)) return -EIO; // 18 µA
 
         // EMF
         //write_RAM(0x92A7, 36001);
         //C0
-        (void)write_RAM(0x92A9, 480); //bat1:250
+        if (write_RAM(0x92A9, 480)) return -EIO; //bat1:250
         //R0
-        (void)write_RAM(0x92AB, 19941); //bat1: 19941 //22542 //new bat:  17340
+        if (write_RAM(0x92AB, 19941)) return -EIO; //bat1: 19941 //22542 //new bat:  17340
         //R1
         //write_RAM(0x92AF, 3160);
 
@@ -489,21 +462,18 @@ void BQ27220::setup(const battery_settings &_battery_settings, bool init) {
         // do not use, only on CT makes sense:
         // SOC Flag, enable FC voltage detection
         uint8_t flags_b = 0x8C;
-        (void)write_RAM(0x9281, &flags_b, sizeof(flags_b));
+        if (write_RAM(0x9281, &flags_b, sizeof(flags_b))) return -EIO;
 
         // Overload current
-        (void)write_RAM(0x9264, _battery_settings.i_gauge_overload);
+        if (write_RAM(0x9264, _battery_settings.i_gauge_overload)) return -EIO;
 
         // CEDV Smoothing Config
         uint8_t cedv_conf = 0x0D; //Default: 0x08, Enable SMEXT, SMEN 0x0D
-        (void)write_RAM(0x9271, &cedv_conf, sizeof(cedv_conf));
+        if (write_RAM(0x9271, &cedv_conf, sizeof(cedv_conf))) return -EIO;
 
-        (void)write_RAM(0x9272, 3700);
+        if (write_RAM(0x9272, 3700)) return -EIO;
 
-        exit_config_update(init);
-
-        // put fuel gauge to sealed state
-        write_command(SEAL);
+        return 0;
 }
 
 int BQ27220::set_int_callback(gpio_callback_handler_t handler) {

@@ -40,6 +40,9 @@ public:
     static k_work_delayable power_down_work;
 private:
     void configure_charger_for_startup();
+    int configure_gauge_at_startup();
+    void schedule_gauge_retry(int error);
+    static void retry_gauge_setup(void *context, void *, void *);
     bool power_on = false;
     bool charging_disabled = false;
     uint16_t last_charging_state = 0;
@@ -57,7 +60,7 @@ private:
     static k_work_delayable charge_ctrl_delayable;
 
     //static k_work power_down_work;
-    static k_work fuel_gauge_work;
+    static k_work_delayable fuel_gauge_work;
     static k_work battery_controller_work;
 
     static void charge_ctrl_work_handler(struct k_work * work);

@@ -220,12 +220,15 @@ voltage readback and gauge target. The selected profile remains fixed until
 reboot, so a later sensor initialization cannot raise the fallback voltage.
 As in 2.3.2, USB charging is enabled before gauge configuration, which can power
 the battery-side gauge when no cell is fitted. Charger enable is not gated on a
-successful fuel-gauge availability check. Gauge configuration waits for its
-mode transitions without a timeout, and an unresponsive gauge can therefore
-prevent startup from completing and leave charging enabled without reaching the
-startup voltage and temperature checks. The
-full-charge-capacity mismatch check can reconfigure the gauge and reset its
-learned capacity.
+successful fuel-gauge availability check. The BQ27220 driver waits up to five
+seconds each for entry to and exit from configuration mode, including settling
+time. On an I²C error or timeout, startup continues to the battery checks.
+A background thread retries automatic setup ten seconds after each failure
+until it succeeds. Other devices can use I²C between gauge transfers. Battery
+workers defer during setup. The manual `battery setup` command makes one
+attempt and reboots only on success. A full-charge-capacity mismatch can
+still trigger reconfiguration and reset learned capacity.
+
 As in 2.2.9, charger setup writes the profile without requiring register
 readback before enabling charging. I2C errors are logged, but do not prevent
 charge enable. A failed or ignored voltage write can leave an older charger

@@ -1,4 +1,5 @@
 #include "PowerManager.h"
+#include "BatteryLock.h"
 
 #include "macros_common.h"
 
@@ -45,7 +46,7 @@ K_WORK_DELAYABLE_DEFINE(PowerManager::power_down_work, PowerManager::power_down_
 
 //K_WORK_DEFINE(PowerManager::power_down_work, PowerManager::power_down_work_handler);
 //K_WORK_DEFINE(PowerManager::charge_ctrl_work, PowerManager::charge_ctrl_work_handler);
-K_WORK_DEFINE(PowerManager::fuel_gauge_work, PowerManager::fuel_gauge_work_handler);
+K_WORK_DELAYABLE_DEFINE(PowerManager::fuel_gauge_work, PowerManager::fuel_gauge_work_handler);
 K_WORK_DEFINE(PowerManager::battery_controller_work, PowerManager::battery_controller_work_handler);
 
 ZBUS_CHAN_DEFINE(battery_chan, struct battery_data, NULL, NULL, ZBUS_OBSERVERS_EMPTY,
@@ -60,7 +61,7 @@ void PowerManager::fuel_gauge_callback(const struct device *dev, struct gpio_cal
 	ARG_UNUSED(cb);
 	ARG_UNUSED(pins);
     LOG_DBG("Fuel Gauge GPOUT Interrupt");
-    k_work_submit(&fuel_gauge_work);
+    k_work_reschedule(&fuel_gauge_work, K_NO_WAIT);
 }
 
 void PowerManager::battery_controller_callback(const struct device *dev, struct gpio_callback *cb, uint32_t pins) {
@@ -76,7 +77,7 @@ void PowerManager::power_good_callback(const struct device *dev, struct gpio_cal
 	ARG_UNUSED(pins);
     bool power_good = battery_controller.power_connected();
 
-    k_work_submit(&fuel_gauge_work);
+    k_work_reschedule(&fuel_gauge_work, K_NO_WAIT);
 
     if (power_good) {
         power_manager.last_charging_state = 0;
@@ -121,7 +122,12 @@ void PowerManager::battery_controller_work_handler(struct k_work * work) {
 
 void PowerManager::fuel_gauge_work_handler(struct k_work * work) {
 	ARG_UNUSED(work);
-    TWIMLock battery_lock(I2C1);
+    // Never make the system workqueue wait for a gauge mode transition.
+    BatteryLock battery_lock(K_NO_WAIT);
+    if (!battery_lock) {
+        k_work_reschedule(&fuel_gauge_work, K_MSEC(100));
+        return;
+    }
     int ret;
     battery_level_status status;
 
@@ -271,7 +277,7 @@ void PowerManager::fuel_gauge_work_handler(struct k_work * work) {
     }
 
 	//ret = k_msgq_put(&battery_queue, &msg, K_NO_WAIT);
-    // Observers may read battery status; never publish while holding I2C.
+    // Observers may read battery status. Release the lock before publishing.
     battery_lock.unlock();
 	ret = zbus_chan_pub(&battery_chan, &msg, K_FOREVER);
 	if (ret) {
@@ -284,6 +290,57 @@ void PowerManager::configure_charger_for_startup() {
     // As in 2.3.2, allow the charger to supply BAT before gauge setup.
     // The gauge may itself need BAT power when no cell is fitted.
     battery_controller.enable_charge();
+}
+
+int PowerManager::configure_gauge_at_startup() {
+    BatteryLock lock;
+    configure_charger_for_startup();
+    battery_controller.set_int_callback(battery_controller_callback);
+
+    op_state state;
+    const int ret = fuel_gauge.operation_state(state);
+    if (ret) return ret;
+    bool setup_required = state.SEC != BQ27220::SEALED;
+    // Grepow needs its profile even when migrating a sealed VARTA gauge.
+    if (_imu_address == 0x69) {
+        setup_required |= std::fabs(fuel_gauge.design_cap() - _battery_settings.capacity) > 0.5f;
+        setup_required |= std::fabs(fuel_gauge.charge_voltage() - _battery_settings.u_term) > 0.011f;
+        setup_required |= std::fabs(fuel_gauge.charge_current() - _battery_settings.i_charge) > 0.5f;
+    }
+#if defined(CONFIG_BOOTLOADER_MCUBOOT) && defined(CONFIG_SETUP_FUEL_GAUGE)
+    setup_required |= !boot_is_img_confirmed();
+#endif
+    return setup_required ? fuel_gauge.setup(_battery_settings) : 0;
+}
+
+// A retry can sleep for several seconds. Keep it off the system workqueue
+// used by the power, LED and button handlers. Only one boot path starts it.
+static K_THREAD_STACK_DEFINE(gauge_retry_stack, 1536);
+static struct k_thread gauge_retry_thread;
+
+void PowerManager::schedule_gauge_retry(int error) {
+    ARG_UNUSED(error);
+    LOG_WRN("Gauge setup failed (%d), retrying in 10 s", error);
+    k_thread_create(&gauge_retry_thread, gauge_retry_stack, K_THREAD_STACK_SIZEOF(gauge_retry_stack),
+                    retry_gauge_setup, this, nullptr, nullptr, K_PRIO_PREEMPT(5), 0, K_SECONDS(10));
+}
+
+void PowerManager::retry_gauge_setup(void *context, void *, void *) {
+    auto &manager = *static_cast<PowerManager *>(context);
+    for (;;) {
+        int ret;
+        {
+            BatteryLock lock;
+            ret = fuel_gauge.setup(manager._battery_settings);
+        }
+        if (!ret) {
+            LOG_INF("Fuel gauge configured after retry");
+            k_work_reschedule(&fuel_gauge_work, K_NO_WAIT);
+            return;
+        }
+        LOG_WRN("Gauge setup failed (%d), retrying in 10 s", ret);
+        k_sleep(K_SECONDS(10));
+    }
 }
 
 int PowerManager::begin() {
@@ -386,31 +443,8 @@ int PowerManager::begin() {
         indicate_usb_power();
     }
 
-    {
-        TWIMLock battery_lock(I2C1);
-        configure_charger_for_startup();
-        battery_controller.set_int_callback(battery_controller_callback);
-
-        // check setup
-        op_state state = fuel_gauge.operation_state();
-        bool setup_fuel_gauge = state.SEC != BQ27220::SEALED;
-        // Grepow needs its profile programmed even when migrating an already
-        // sealed gauge from a VARTA build.
-        if (_imu_address == 0x69) {
-            setup_fuel_gauge |= std::fabs(fuel_gauge.design_cap() - _battery_settings.capacity) > 0.5f;
-            setup_fuel_gauge |= std::fabs(fuel_gauge.charge_voltage() - _battery_settings.u_term) > 0.011f;
-            setup_fuel_gauge |= std::fabs(fuel_gauge.charge_current() - _battery_settings.i_charge) > 0.5f;
-        }
-    #if defined(CONFIG_BOOTLOADER_MCUBOOT) && defined(CONFIG_SETUP_FUEL_GAUGE)
-        setup_fuel_gauge |= !boot_is_img_confirmed();
-    #endif
-        // Finish the unseal/configuration sequence before charge_ctrl_delayable can read the gauge.
-        if (setup_fuel_gauge) {
-            fuel_gauge.setup(_battery_settings);
-        }
-    }
-
-    //k_timer_init(&charge_timer, charge_timer_handler, NULL);
+    const int gauge_result = configure_gauge_at_startup();
+    if (gauge_result) schedule_gauge_retry(gauge_result);
 
     bool battery_condition = check_battery();
 
@@ -491,11 +525,14 @@ int PowerManager::begin() {
         //return ret;
     }
 
-    // Preserve the 2.3.2 gauge-capacity check and reconfiguration behavior.
-    float capacity = fuel_gauge.capacity();
-    if (std::fabs(capacity - _battery_settings.capacity) > 1e-4F) {
-        fuel_gauge.setup(_battery_settings);
-        set_error_led();
+    // A failed startup attempt already has a retry pending.
+    if (!gauge_result) {
+        BatteryLock lock;
+        if (std::fabs(fuel_gauge.capacity() - _battery_settings.capacity) > 1e-4F) {
+            const int result = fuel_gauge.setup(_battery_settings);
+            if (result) schedule_gauge_retry(result);
+            set_error_led();
+        }
     }
 
 #ifdef CONFIG_BOOTLOADER_MCUBOOT
@@ -530,7 +567,7 @@ void PowerManager::set_error_led(int val) {
 }
 
 bool PowerManager::check_battery() {
-    TWIMLock battery_lock(I2C1);
+    BatteryLock battery_lock;
     bool charging = battery_controller.power_connected();
 
     if (charging) {
@@ -564,7 +601,7 @@ bool PowerManager::check_battery() {
 }
 
 void PowerManager::get_battery_status(battery_level_status &status) {
-    TWIMLock battery_lock(I2C1);
+    BatteryLock battery_lock;
     battery_controller.exit_high_impedance();
     uint8_t charging_state = battery_controller.read_charging_state() >> 6;
 
@@ -595,7 +632,7 @@ void PowerManager::get_battery_status(battery_level_status &status) {
 }
 
 void PowerManager::get_energy_status(battery_energy_status &status) {
-    TWIMLock battery_lock(I2C1);
+    BatteryLock battery_lock;
     float voltage = fuel_gauge.voltage();
     float current_mA = fuel_gauge.current();
     float capacity = fuel_gauge.capacity(); 
@@ -607,7 +644,7 @@ void PowerManager::get_energy_status(battery_energy_status &status) {
 }
 
 void PowerManager::get_health_status(battery_health_status &status) {
-    TWIMLock battery_lock(I2C1);
+    BatteryLock battery_lock;
     float state_of_health = fuel_gauge.state_of_health();
     int cycle_count = fuel_gauge.cycle_count();
     float temp = fuel_gauge.temperature(); 
@@ -753,7 +790,14 @@ int PowerManager::power_down(bool fault, bool stay_off_while_charging) {
 
 
 void PowerManager::charge_task() {
-    TWIMLock battery_lock(I2C1);
+    BatteryLock battery_lock(K_NO_WAIT);
+    if (!battery_lock) {
+        // The handler's regular k_work_schedule preserves this earlier deadline.
+        if (battery_controller.power_connected()) {
+            k_work_reschedule(&charge_ctrl_delayable, K_MSEC(100));
+        }
+        return;
+    }
     uint16_t charging_state = battery_controller.read_charging_state() >> 6;
 
     //LOG_INF("Charger Watchdog ...................");
@@ -764,7 +808,7 @@ void PowerManager::charge_task() {
         battery_controller.enable_charge();
     }
 
-    k_work_submit(&fuel_gauge_work);
+    k_work_reschedule(&fuel_gauge_work, K_NO_WAIT);
 
     last_charging_state = charging_state;
 }
@@ -773,17 +817,18 @@ int cmd_setup_fuel_gauge(const struct shell *shell, size_t argc, const char **ar
     ARG_UNUSED(argc);
     ARG_UNUSED(argv);
 
-    TWIMLock battery_lock(I2C1);
+    BatteryLock battery_lock;
     ARG_UNUSED(shell);
-    fuel_gauge.setup(power_manager._battery_settings);
+    const int ret = fuel_gauge.setup(power_manager._battery_settings);
     battery_lock.unlock();
+    if (ret) return ret;
     power_manager.reboot();
 
     return 0;
 }
 
 int cmd_battery_info(const struct shell *shell, size_t argc, const char **argv) {
-    TWIMLock battery_lock(I2C1);
+    BatteryLock battery_lock;
     ARG_UNUSED(argc);
 	ARG_UNUSED(argv);
 

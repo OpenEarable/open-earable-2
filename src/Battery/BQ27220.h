@@ -134,14 +134,15 @@ public:
     float charge_voltage();
     int cycle_count();
     float standby_current();
-    op_state operation_state();
+    /** Read OperationStatus. Returns -EIO instead of decoding a failed read as zero. */
+    int operation_state(op_state &state);
     gauge_status gauging_state();
-    void write_command(commands command);
-    void enter_config_update();
-    void exit_config_update(bool init = true);
 
-    void full_access();
-    void setup(const battery_settings &_battery_settings, bool init = true);
+    /** Apply the profile once. Each configuration transition has a five-second
+     * deadline. Returns 0, -EIO on a failed transfer or -ETIMEDOUT on a stuck
+     * transition. Callers must serialize setup against other gauge operations.
+     */
+    int setup(const battery_settings &_battery_settings, bool init = true);
 
     int set_wakeup_int();
 
@@ -151,13 +152,15 @@ public:
     int set_int_callback(gpio_callback_handler_t handler);
 private:
     bool readReg(uint8_t reg, uint8_t * buffer, uint16_t len);
-    void writeReg(uint8_t reg, uint8_t * buffer, uint16_t len);
+    int writeReg(uint8_t reg, uint8_t * buffer, uint16_t len);
 
     void read_RAM(uint16_t ram_address, uint8_t * data, int len);
     int write_RAM(uint16_t ram_address, uint8_t * data, int len, bool check = false);
     int write_RAM(uint16_t ram_address, uint16_t val, bool check = false);
 
-    void write_command(uint16_t cmd);
+    int write_command(uint16_t cmd);
+    int set_config_update(bool enabled, bool init);
+    int write_profile(const battery_settings &_battery_settings);
 
     int address = DT_REG_ADDR(DT_NODELABEL(bq27220));
 

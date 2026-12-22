@@ -6,9 +6,11 @@
 #include <cmath>
 #include <new>
 #include "BQ25120a.h"
+#include "BatteryLock.h"
 #include "battery_profile.h"
 #include <zephyr/logging/log.h>
 
+K_MUTEX_DEFINE(battery_mutex);
 const device fake_device{};
 std::atomic<uint64_t> clock_us{0};
 bool cd_high=true,usb_power=true,lsctrl_high=true;
@@ -46,14 +48,15 @@ static int reboots=0;
 struct k_work {};
 struct k_work_delayable {};
 #define K_SECONDS(x) (x)
+#define K_MSEC(x) (x)
 #define K_NO_WAIT 0
 #define CONFIG_BATTERY_CHARGE_CONTROLLER_FAST_INTERVAL_SECONDS 1
 #define CONFIG_BATTERY_CHARGE_CONTROLLER_NORMAL_INTERVAL_SECONDS 10
 static bool battery_update_pending=false;
 static int shutdown_requests=0,charge_cancellations=0;
-static int k_work_submit(k_work *) {battery_update_pending=true;return 0;}
+static int gauge_delay = -1, charge_delay = -1;
 static int k_work_schedule(k_work_delayable *,int) {return 0;}
-static int k_work_reschedule(k_work_delayable *,int) {shutdown_requests++;return 0;}
+static int k_work_reschedule(k_work_delayable *,int);
 static int k_work_cancel_delayable(k_work_delayable *) {charge_cancellations++;return 0;}
 enum charging_state {DISCHARGING,BATTERY_LOW,BATTERY_CRITICAL,POWER_CONNECTED,
                      CHARGING,PRECHARGING,TRICKLE_CHARGING,FULLY_CHARGED,FAULT};
@@ -74,12 +77,13 @@ struct PowerManager {
     uint16_t last_charging_state=1;
     charging_state last_charging_msg_state=DISCHARGING;
     int chrg_interval=10;
-    static k_work fuel_gauge_work;
+    static k_work_delayable fuel_gauge_work;
     static k_work_delayable charge_ctrl_delayable,power_down_work;
     static void power_good_callback(const device *,gpio_callback *,uint32_t);
     static void fuel_gauge_work_handler(k_work *);
     void charge_task();
     void configure_charger_for_startup();
+    static void retry_gauge_setup(void *, void *, void *);
     void get_battery_status(battery_level_status &);
     bool check_battery();
     void reboot() {
@@ -87,8 +91,19 @@ struct PowerManager {
         std::thread reader([]{TWIMLock lock(I2C1);});reader.join();reboots++;
     }
 } power_manager;
-k_work PowerManager::fuel_gauge_work;
+k_work_delayable PowerManager::fuel_gauge_work;
 k_work_delayable PowerManager::charge_ctrl_delayable,PowerManager::power_down_work;
+static int k_work_reschedule(k_work_delayable *work, int delay) {
+    if (work == &PowerManager::fuel_gauge_work) {
+        battery_update_pending = true;
+        gauge_delay = delay;
+    } else if (work == &PowerManager::charge_ctrl_delayable) {
+        charge_delay = delay;
+    } else {
+        ++shutdown_requests;
+    }
+    return 0;
+}
 struct Gauge {
     uint8_t level=70;
     float voltage_value=3.8f, temperature_value=25.0f;
@@ -105,12 +120,23 @@ struct Gauge {
     }
     float temperature(){return temperature_value;}
     bat_status battery_status(){return status;}
-    void setup(const battery_settings &) {
+    int failures=0, attempts=0;
+    int setup(const battery_settings &) {
+        ++attempts;
         std::unique_lock<std::mutex> lock(signals);
         configuration_entered=true;cv.notify_all();
         if(block_configuration)cv.wait(lock,[]{return release_configuration;});
+        if (failures > 0) { --failures; return -ETIMEDOUT; }
+        return 0;
     }
 } fuel_gauge;
+static int backoffs=0;
+static void k_sleep(int seconds) {
+    assert(seconds == 10);
+    std::thread reader([] { BatteryLock lock; TWIMLock bus(I2C1); });
+    reader.join();
+    ++backoffs;
+}
 struct shell {};
 static constexpr uint8_t BMI160_CHIP_ID_ADDR=0,BMI160_CHIP_ID=0xd1,BMX160_CHIP_ID=0xd8;
 static constexpr uint8_t BMI160_I2C_ADDR_SDO_LOW=0x68,BMI160_I2C_ADDR_SDO_HIGH=0x69;
@@ -269,6 +295,14 @@ int main() {
     std::this_thread::sleep_for(std::chrono::milliseconds(30));
     {std::lock_guard<std::mutex> lock(signals);assert(!configuration_entered);release_worker=true;cv.notify_all();}
     {std::unique_lock<std::mutex> lock(signals);assert(cv.wait_for(lock,std::chrono::seconds(2),[]{return configuration_entered;}));}
+    // The configuration owns only the battery mutex, so an unrelated I2C
+    // client can use the bus even while the gauge is waiting on the chip.
+    std::thread led([] { TWIMLock bus(I2C1); });
+    led.join();
+    power_manager.charge_task();
+    PowerManager::fuel_gauge_work_handler(nullptr);
+    assert(gauge_delay == 100 && charge_delay == 100);
+    std::puts("PASS: workers defer during gauge configuration without blocking I2C or the queue");
     std::atomic<bool> new_finished{false};
     std::thread new_worker([&]{assert(power_manager.check_battery());new_finished=true;});
     std::this_thread::sleep_for(std::chrono::milliseconds(30));assert(!new_finished);
@@ -278,6 +312,13 @@ int main() {
     pause_worker=false;block_configuration=false;
     assert(cmd_setup_fuel_gauge(nullptr,0,nullptr)==0 && reboots==2);
     std::puts("PASS: reboot releases the bus before draining other workers");
+    fuel_gauge.failures=1;
+    assert(cmd_setup_fuel_gauge(nullptr,0,nullptr)==-ETIMEDOUT && reboots==2);
+    std::puts("PASS: failed shell setup returns the error without rebooting");
+    fuel_gauge.attempts=0;fuel_gauge.failures=2;battery_update_pending=false;
+    PowerManager::retry_gauge_setup(&power_manager,nullptr,nullptr);
+    assert(backoffs==2 && fuel_gauge.attempts==3 && battery_update_pending);
+    std::puts("PASS: automatic retries release both locks, back off 10 s and stop on success");
     clock_us=300;BMX160 imu;assert(imu.detect());
     assert(clock_us>=10300 && imu._addr==0x69 && imu._standalone_bmi160);
     std::puts("PASS: a sensor requiring 10 ms POR is identified after rail startup");

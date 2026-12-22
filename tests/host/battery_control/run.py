@@ -21,6 +21,7 @@ with tempfile.TemporaryDirectory(prefix='oe-battery-control-') as temp:
     temp=Path(temp)
     (temp/'production_functions.inc').write_text('\n'.join([
         function('src/Battery/PowerManager.cpp','void PowerManager::configure_charger_for_startup()'),
+        function('src/Battery/PowerManager.cpp','void PowerManager::retry_gauge_setup('),
         function('src/Battery/PowerManager.cpp','bool PowerManager::check_battery()'),
         function('src/Battery/PowerManager.cpp','void PowerManager::power_good_callback('),
         function('src/Battery/PowerManager.cpp','void PowerManager::fuel_gauge_work_handler('),
@@ -38,6 +39,13 @@ with tempfile.TemporaryDirectory(prefix='oe-battery-control-') as temp:
         '-x','c++',str(ROOT/'src/Battery/battery_profile.c'),str(HERE/'main.cpp'),
         '-o',str(binary)],check=True)
     subprocess.run([str(binary)],check=True,timeout=15)
+    gauge_binary=temp/'gauge_setup'
+    subprocess.run([os.environ.get('CXX','c++'),'-std=c++17','-pthread','-Wall','-Wextra',
+        '-I'+str(HERE/'stubs'),'-I'+str(ROOT/'src/Wire'),
+        '-I'+str(ROOT/'src/Battery'),'-I'+str(ROOT/'include'),
+        str(ROOT/'src/Battery/BQ27220.cpp'),str(ROOT/'src/Wire/TWIM.cpp'),
+        str(HERE/'gauge.cpp'),'-o',str(gauge_binary)],check=True)
+    subprocess.run([str(gauge_binary)],check=True,timeout=10)
     (temp/'bootloader_functions.inc').write_text('\n'.join([
         function('boards/teco/openearable_v2/mcuboot_hook.c', 'static int read_charger_ldo('),
         function('boards/teco/openearable_v2/mcuboot_hook.c', 'static void charger_watchdog_handler('),

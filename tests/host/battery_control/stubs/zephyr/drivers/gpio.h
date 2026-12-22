@@ -5,6 +5,7 @@ struct gpio_callback {uint32_t pin_mask=0;};
 using gpio_callback_handler_t=void(*)(const device *,gpio_callback *,uint32_t);
 enum {pg_gpios=1,cd_gpios=2,int_gpios=3,enable_gpios=4};
 #define GPIO_DT_SPEC_GET(n,p) gpio_dt_spec{&fake_device,p}
+#define GPIO_DT_SPEC_GET_OR(n,p,fallback) gpio_dt_spec{&fake_device,5}
 #define GPIO_INPUT 1
 #define GPIO_OUTPUT_INACTIVE 2
 #define GPIO_OUTPUT_ACTIVE 4
