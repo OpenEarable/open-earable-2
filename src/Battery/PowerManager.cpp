@@ -333,13 +333,12 @@ int PowerManager::begin() {
     const uint8_t boot_events = boot_charger_take(&NRF_POWER->GPREGRET[1]);
     if (boot_events & BOOT_CHARGER_RESET) bat_state |= 1 << 4;
 
+    // Start with the fallback voltage while identifying the board.
+    battery_controller.write_battery_voltage_control(4.2f);
+
     // Configure the rail before the LED, SD card or sensors can acquire it.
     configure_3v3(3);
     if (!rail_ready) LOG_WRN("3.3 V unavailable, continuing charger startup");
-
-    // Never retain a previous 4.3 V profile while probing an unidentified board.
-    battery_controller.disable_charge();
-    battery_controller.write_battery_voltage_control(4.2f);
 
     button_state btn = battery_controller.read_button_state();
 

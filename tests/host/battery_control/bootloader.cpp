@@ -6,12 +6,16 @@
 #include "boot_charger_status.h"
 
 struct device {};
-struct gpio_dt_spec {};
+struct gpio_dt_spec { const device *port; int pin,dt_flags; };
 struct k_work {};
 struct k_work_delayable {};
 static device fake_bus;
 static const device *charger_i2c = &fake_bus;
-static gpio_dt_spec ls_3_3_pin;
+static gpio_dt_spec ls_3_3_pin,charger_cd_pin,charger_pg_pin;
+static bool cd_high,usb_power=true;
+static int wake_us;
+#define DEVICE_DT_GET(node) (&fake_bus)
+enum { GPIO_ACTIVE_HIGH=0,GPIO_INPUT,GPIO_OUTPUT_INACTIVE,GPIO_OUTPUT_ACTIVE };
 static k_work_delayable charger_watchdog_work;
 static bool rail_enabled, bus_ready = true, drop_writes, fail_reads, fail_gpio;
 static int scheduled;
@@ -23,13 +27,27 @@ static constexpr uint8_t CHARGER_LDO_MASK = 0x7c, CHARGER_LDO_3V3 = 25 << 2;
 #define ARG_UNUSED(x) (void)(x)
 #define K_SECONDS(x) (x)
 static bool device_is_ready(const device *) { return bus_ready; }
-static void k_busy_wait(int) {}
-static int gpio_pin_set_dt(const gpio_dt_spec *, int value) {
+static void k_busy_wait(int us) { if (cd_high) wake_us+=us; }
+static int gpio_pin_get_dt(const gpio_dt_spec *pin) {
+    assert(pin==&charger_pg_pin);
+    return usb_power;
+}
+static int gpio_pin_configure_dt(const gpio_dt_spec *pin,int flags) {
+    if (pin==&charger_cd_pin) cd_high=flags==GPIO_OUTPUT_ACTIVE;
+    if (pin==&charger_pg_pin) assert(flags==GPIO_INPUT);
+    return 0;
+}
+static int gpio_pin_set_dt(const gpio_dt_spec *pin, int value) {
     if (fail_gpio) return -EIO;
-    rail_enabled = value;
+    if (pin==&charger_cd_pin) {
+        assert(!usb_power || !value);
+        cd_high=value;
+        wake_us=0;
+    } else rail_enabled = value;
     return 0;
 }
 static int i2c_reg_read_byte(const device *, int, int reg, uint8_t *value) {
+    assert(usb_power ? !cd_high : (cd_high && wake_us>=1000));
     if (fail_reads) return -EIO;
     assert(reg == 0);
     *value = control; control &= ~0x10;
@@ -55,6 +73,22 @@ static void k_work_schedule(k_work_delayable *, int) { scheduled++; }
 #include "bootloader_functions.inc"
 
 int main() {
+    cd_high=true;
+    assert(init_load_switch()==0 && !cd_high);
+    usb_power=false;
+    assert(init_3v3_regulator()==0 && !cd_high);
+    usb_power=true;
+    charger_watchdog_handler(nullptr);
+    assert(!cd_high && rail_enabled);
+    usb_power=false;
+    charger_watchdog_handler(nullptr);
+    assert(!cd_high && rail_enabled);
+    fail_reads=true;
+    charger_watchdog_handler(nullptr);
+    assert(!cd_high && !rail_enabled);
+    assert(init_3v3_regulator()==-EIO && !cd_high);
+    fail_reads=false;usb_power=true;
+    std::puts("PASS: MCUboot keeps CD low on USB and releases it after battery-only I2C access");
     for (uint8_t initial : {uint8_t(0x7c), uint8_t(0xfd), uint8_t(0x64)}) {
         rail_enabled = false; ldo = initial; scheduled = 0;
         assert(init_3v3_regulator() == 0);

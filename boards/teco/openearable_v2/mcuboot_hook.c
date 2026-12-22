@@ -23,11 +23,26 @@ static const struct gpio_dt_spec ls_3_3_pin = {
 static const struct gpio_dt_spec charger_cd_pin = {
     .port = DEVICE_DT_GET(DT_NODELABEL(gpio0)), .pin = 17, .dt_flags = GPIO_ACTIVE_HIGH
 };
+static const struct gpio_dt_spec charger_pg_pin = {
+    .port = DEVICE_DT_GET(DT_NODELABEL(gpio0)), .pin = 18, .dt_flags = GPIO_ACTIVE_LOW | GPIO_PULL_UP
+};
 
 #define CHARGER_ADDR DT_REG_ADDR(DT_NODELABEL(bq25120a))
 #define CHARGER_LDO_CTRL 0x07
 #define CHARGER_LDO_MASK 0x7c
 #define CHARGER_LDO_3V3 (25U << 2)
+
+/* CD low permits USB charging. Only battery-powered I2C needs CD high. */
+static int wake_charger_for_i2c(void)
+{
+    int pg = gpio_pin_get_dt(&charger_pg_pin);
+    if (pg < 0) return pg;
+    if (pg) return 0;
+
+    int ret = gpio_pin_set_dt(&charger_cd_pin, 1);
+    if (!ret) k_busy_wait(1000);
+    return ret;
+}
 
 /* Reading 0x07 also consumes the adjacent button flags on this charger.
  * Receive both bytes, and retain the wake reason for the application. */
@@ -52,7 +67,8 @@ static void charger_watchdog_handler(struct k_work *work)
     uint8_t status;
     ARG_UNUSED(work);
     /* Any transaction feeds the charger watchdog during long image swaps. */
-    int ret = read_charger_ldo(&status);
+    int ret = wake_charger_for_i2c();
+    if (!ret) ret = read_charger_ldo(&status);
     if (ret || (status & CHARGER_LDO_MASK) != CHARGER_LDO_3V3) {
         gpio_pin_set_dt(&ls_3_3_pin, 0);
         if (!ret && (status & 0x80)) {
@@ -60,9 +76,10 @@ static void charger_watchdog_handler(struct k_work *work)
             i2c_reg_write_byte(charger_i2c, CHARGER_ADDR, CHARGER_LDO_CTRL, status & ~0x80);
         }
         printk("3.3 V regulator lost configuration.\n");
-        return;
+    } else {
+        k_work_schedule(&charger_watchdog_work, K_SECONDS(10));
     }
-    k_work_schedule(&charger_watchdog_work, K_SECONDS(10));
+    gpio_pin_set_dt(&charger_cd_pin, 0);
 }
 
 static void blink_timer_handler(struct k_timer *timer) {
@@ -144,27 +161,19 @@ int init_load_switch()
         return ret;
     }
 
-    /* Inhibit charging on USB and wake I2C when running from the battery. */
-    ret = gpio_pin_configure_dt(&charger_cd_pin, GPIO_OUTPUT_ACTIVE);
+    ret = gpio_pin_configure_dt(&charger_cd_pin, GPIO_OUTPUT_INACTIVE);
     if (ret != 0) return ret;
-
-    return 0;
+    return gpio_pin_configure_dt(&charger_pg_pin, GPIO_INPUT);
 }
 
 SYS_INIT(init_load_switch, PRE_KERNEL_2, 80);
 
 /* The external flash needs 3.3 V during MCUboot. Program the LDO after I2C
  * initialization but before SPI NOR initialization (priority 80). */
-static int init_3v3_regulator(void)
+static int configure_3v3_regulator(void)
 {
     uint8_t status;
-    int ret;
-
-    /* Never replay a snapshot left by an interrupted previous boot. */
-    (void)boot_charger_take(&NRF_POWER->GPREGRET[1]);
-    if (!device_is_ready(charger_i2c)) return -ENODEV;
-    k_busy_wait(1000); /* CD needs up to 1 ms to wake the I2C interface. */
-    ret = read_charger_ldo(&status);
+    int ret = read_charger_ldo(&status);
     if (ret) return ret;
     k_busy_wait(100);
     if (status & 0x80) {
@@ -189,6 +198,18 @@ static int init_3v3_regulator(void)
     k_work_init_delayable(&charger_watchdog_work, charger_watchdog_handler);
     k_work_schedule(&charger_watchdog_work, K_SECONDS(10));
     return 0;
+}
+
+static int init_3v3_regulator(void)
+{
+    /* Never replay a snapshot left by an interrupted previous boot. */
+    (void)boot_charger_take(&NRF_POWER->GPREGRET[1]);
+    if (!device_is_ready(charger_i2c)) return -ENODEV;
+
+    int ret = wake_charger_for_i2c();
+    if (!ret) ret = configure_3v3_regulator();
+    int cd_ret = gpio_pin_set_dt(&charger_cd_pin, 0);
+    return ret ? ret : cd_ret;
 }
 
 SYS_INIT(init_3v3_regulator, POST_KERNEL, 60);

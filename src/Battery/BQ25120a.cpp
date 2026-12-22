@@ -33,23 +33,21 @@ int BQ25120a::begin() {
                 return ret;
         }
 
-        // Keep the input buffer enabled so diagnostics can read the actual CD gate.
-        ret = gpio_pin_configure_dt(&cd_pin, GPIO_OUTPUT_ACTIVE | GPIO_INPUT);
-	if (ret != 0) {
-                LOG_ERR("Failed to set GPOUT as input.\n");
+        // Start with CD low as in 2.2.8. Battery-only I2C raises it on demand.
+        ret = gpio_pin_configure_dt(&cd_pin, GPIO_OUTPUT_INACTIVE | GPIO_INPUT);
+        if (ret != 0) {
+                LOG_ERR("Failed to configure CD: %d", ret);
                 return ret;
         }
 
         ret = gpio_pin_interrupt_configure_dt(&pg_pin, GPIO_INT_EDGE_BOTH);
         if (ret != 0) {
-                LOG_ERR("Failed to setup interrupt on PG.\n");
-                return ret;
+                LOG_WRN("PG interrupt unavailable (%d), continuing charger setup", ret);
         }
 
         ret = gpio_pin_interrupt_configure_dt(&int_pin, GPIO_INT_EDGE_TO_ACTIVE);
         if (ret != 0) {
-                LOG_ERR("Failed to setup interrupt on INT: ERROR -%i.\n", ret);
-                return ret;
+                LOG_WRN("INT interrupt unavailable (%d), continuing charger setup", ret);
         }
 
         _i2c->begin();

@@ -46,8 +46,11 @@ with tempfile.TemporaryDirectory(prefix='oe-battery-control-') as temp:
     subprocess.run(compiler+[str(HERE/'gauge.cpp'),'-o',str(gauge)],check=True)
     subprocess.run([str(gauge)],check=True,timeout=15)
     (temp/'bootloader_functions.inc').write_text('\n'.join([
+        function('boards/teco/openearable_v2/mcuboot_hook.c', 'int init_load_switch('),
+        function('boards/teco/openearable_v2/mcuboot_hook.c', 'static int wake_charger_for_i2c('),
         function('boards/teco/openearable_v2/mcuboot_hook.c', 'static int read_charger_ldo('),
         function('boards/teco/openearable_v2/mcuboot_hook.c', 'static void charger_watchdog_handler('),
+        function('boards/teco/openearable_v2/mcuboot_hook.c', 'static int configure_3v3_regulator('),
         function('boards/teco/openearable_v2/mcuboot_hook.c', 'static int init_3v3_regulator('),
     ]))
     bootloader_binary=temp/'bootloader_3v3'

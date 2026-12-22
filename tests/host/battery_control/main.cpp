@@ -141,8 +141,8 @@ static void reset() {
     battery_controller.~BQ25120a();new(&battery_controller)BQ25120a(&I2C1);
     fail_read=fail_write=drop_write=-1;std::memset(regs,0,sizeof(regs));
     regs[5]=0x8c; // Simulate a retained 4.30 V charger configuration.
-    usb_power=true;cd_high=false;lsctrl_high=true;
-    assert(battery_controller.begin()==0 && cd_high);
+    usb_power=true;cd_high=true;lsctrl_high=true;
+    assert(battery_controller.begin()==0 && !cd_high);
     power_manager.power_on=true;power_manager.charging_disabled=false;
     power_manager.rail_ready=false;ldo_reads=0;
     power_manager.last_charging_state=1;
@@ -156,6 +156,21 @@ static void configured() {
     battery_controller.setup(power_manager._battery_settings);
 }
 int main() {
+    for (unsigned pin : {pg_gpios,int_gpios}) {
+        fail_irq_pin=pin;
+        reset();
+        battery_controller.exit_high_impedance();
+        assert(!cd_high && battery_controller.configure_3v3_at_boot()==0);
+        power_manager.configure_charger_for_startup();
+        assert(!cd_high && regs[5]==0x78);
+    }
+    fail_irq_pin=0;
+    reset();usb_power=false;
+    battery_controller.exit_high_impedance();
+    assert(cd_high);
+    battery_controller.enter_high_impedance();
+    assert(!cd_high);
+    std::puts("PASS: CD starts low despite IRQ failures and wakes I2C on battery power");
     // On USB, the selected voltage is programmed and BAT is enabled before
     // gauge configuration, even when the gauge is not yet responsive.
     for (uint8_t address : {uint8_t(0x68), uint8_t(0x69), uint8_t(0)}) {
