@@ -32,6 +32,9 @@ with tempfile.TemporaryDirectory(prefix='oe-battery-control-') as temp:
         function('src/Battery/PowerManager.cpp','void PowerManager::update_charging('),
         function('src/Battery/PowerManager.cpp','bool PowerManager::check_battery()'),
         function('src/Battery/PowerManager.cpp','void PowerManager::power_good_callback('),
+        function('src/Battery/PowerManager.cpp','void PowerManager::battery_controller_work_handler('),
+        function('src/Battery/PowerManager.cpp','void PowerManager::power_down_work_handler('),
+        function('src/Battery/PowerManager.cpp','int PowerManager::power_down('),
         function('src/Battery/PowerManager.cpp','void PowerManager::charge_ctrl_work_handler('),
         function('src/Battery/PowerManager.cpp','void PowerManager::fuel_gauge_work_handler('),
         function('src/Battery/PowerManager.cpp','void PowerManager::charge_task()'),
@@ -43,7 +46,7 @@ with tempfile.TemporaryDirectory(prefix='oe-battery-control-') as temp:
     binary=temp/'battery_control'
     compiler=[os.environ.get('CXX','c++'),'-std=c++17','-pthread','-Wall','-Wextra',
         '-I'+str(HERE/'stubs'),'-I'+str(temp),'-I'+str(ROOT/'src/Wire'),
-        '-I'+str(ROOT/'src/Battery'),'-I'+str(ROOT/'include'),
+        '-I'+str(ROOT/'src/Battery'),'-I'+str(ROOT/'include'),'-I'+str(ROOT/'boards/teco/openearable_v2'),
         str(ROOT/'src/Wire/TWIM.cpp')]
     subprocess.run(compiler+[str(ROOT/'src/Battery/BQ25120a.cpp'),
         '-x','c++',str(ROOT/'src/Battery/battery_profile.c'),str(HERE/'main.cpp'),

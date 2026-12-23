@@ -15,7 +15,12 @@ enum {pg_gpios=1,cd_gpios=2,int_gpios=3,enable_gpios=4};
 extern bool cd_high,usb_power,lsctrl_high;
 inline int gpio_pin_configure_dt(const gpio_dt_spec *s,int flags) {if(s->pin==2)cd_high=flags&GPIO_OUTPUT_ACTIVE;return 0;}
 inline unsigned fail_irq_pin=0;
-inline int gpio_pin_interrupt_configure_dt(const gpio_dt_spec *s,int) {return s->pin==fail_irq_pin?-EIO:0;}
+inline unsigned wake_pins=0;
+inline int gpio_pin_interrupt_configure_dt(const gpio_dt_spec *s,int mode) {
+    if(s->pin==fail_irq_pin || fail_irq_pin==~0u)return -EIO;
+    if(mode==GPIO_INT_LEVEL_ACTIVE)wake_pins|=1u<<s->pin;
+    return 0;
+}
 inline int gpio_pin_set_dt(const gpio_dt_spec *s,int value) {if(s->pin==2)cd_high=value;if(s->pin==4)lsctrl_high=value;return 0;}
 inline int gpio_pin_get_dt(const gpio_dt_spec *s) {return s->pin==1?usb_power:cd_high;}
 inline void gpio_init_callback(gpio_callback *,gpio_callback_handler_t,uint32_t) {}

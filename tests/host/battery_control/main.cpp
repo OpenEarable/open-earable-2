@@ -108,6 +108,10 @@ struct PowerManager {
     static k_work fuel_gauge_work;
     static k_work_delayable charge_ctrl_delayable,power_down_work;
     static void power_good_callback(const device *,gpio_callback *,uint32_t);
+    static void battery_controller_work_handler(k_work *);
+    static void power_down_work_handler(k_work *);
+    int power_down(bool=false,bool=false);
+    gpio_dt_spec error_led{&fake_device,6};
     static void charge_ctrl_work_handler(k_work *);
     static void fuel_gauge_work_handler(k_work *);
     void charge_task();
@@ -128,6 +132,8 @@ static int k_work_reschedule(k_work_delayable *work,int delay) {
     return 0;
 }
 struct Gauge {
+    int wake_result=0;
+    int set_wakeup_int(){return wake_result;}
     uint8_t level=70;
     float voltage_value=3.8f, temperature_value=25.0f;
     bool voltage_valid=true,temperature_valid=true;
@@ -166,9 +172,27 @@ struct BMX160 {
     bool probeAddress(uint8_t,uint8_t *);
     bool detect();
 };
+// Shutdown side effects. The test stops at the real System OFF or reset call.
+#include "boot_charger_status.h"
+enum {BT_HCI_ERR_REMOTE_USER_TERM_CONN, BT_CONN_TYPE_ALL, SYS_REBOOT_COLD,
+      PM_DEVICE_ACTION_SUSPEND, ls_sd=5, ls_1_8=1, cons=6};
+static int stopped_sensors=0, suspended=0, change_usb=-1;
+static void stop_sensor_manager(){++stopped_sensors;if(change_usb>=0)usb_power=change_usb;}
+static void bt_conn_foreach(int,int,void*){}
+static constexpr int bt_disconnect_handler=0;
+static void bt_le_adv_stop(){}
+static void bt_mgmt_stop_watchdog(){}
+static void pm_device_action_run(int dev,int){suspended|=1<<dev;}
+static struct {void begin(){} void power_off(){}} led_controller;
+static struct {void end(){}} dac;
+#define LOG_PANIC() ((void)0)
+enum class Shutdown { Off, Reboot };
+[[noreturn]] static void sys_poweroff(){throw Shutdown::Off;}
+[[noreturn]] static void sys_reboot(int){throw Shutdown::Reboot;}
 #include "production_functions.inc"
 
 static void reset() {
+    wake_pins=0;stopped_sensors=suspended=0;change_usb=-1;fuel_gauge.wake_result=0;
     battery_controller.~BQ25120a();new(&battery_controller)BQ25120a(&I2C1);
     fail_read=fail_write=drop_write=-1;std::memset(regs,0,sizeof(regs));
     regs[5]=0x8c; // Simulate a retained 4.30 V charger configuration.
@@ -337,7 +361,64 @@ static void recovery_tests(uint8_t imu) {
         assert(battery_controller.read_termination_control().mAh==settings.i_precharge);
     }
 }
+static void shutdown_tests() {
+    for (unsigned pin : {0u,unsigned(pg_gpios),unsigned(int_gpios)}) {
+        for (int path : {0,1,2}) {
+            reset();usb_power=false;power_manager.rail_ready=true;power_manager.in_startup=false;
+            fail_irq_pin=pin;fuel_gauge.wake_result=-EIO;
+            try {
+                if (path==0) {
+                    regs[8]=1;
+                    PowerManager::battery_controller_work_handler(nullptr);
+                } else if (path==1) {
+                    fuel_gauge.status.SYSDWN=true;
+                    PowerManager::fuel_gauge_work_handler(nullptr);
+                    assert(shutdown_requests==1);
+                    PowerManager::power_down_work_handler(nullptr);
+                } else {
+                    power_manager.power_down(); // auto-off
+                }
+                assert(false);
+            } catch (Shutdown mode) {assert(mode==Shutdown::Off);}
+            assert((wake_pins & (BIT(pg_gpios)|BIT(int_gpios))) && !cd_high);
+            assert(stopped_sensors==1 && suspended==(BIT(ls_3_3)|BIT(ls_1_8)|BIT(ls_sd)|BIT(cons)));
+            assert(!retained.GPREGRET[0] && !retained.GPREGRET[1]);
+            fail_irq_pin=0;
+        }
+    }
+    reset();usb_power=false;fail_irq_pin=~0u;
+    assert(power_manager.power_down()==-EIO && !stopped_sensors && !suspended);
+    fail_irq_pin=0;
+    std::puts("PASS: button, SYSDWN and auto-off enter System OFF with a usable wake source");
+    for(int attach : {0,1}) {
+        reset();usb_power=!attach;change_usb=attach;
+        try {power_manager.power_down();assert(false);}
+        catch (Shutdown mode) {assert(mode==Shutdown::Reboot);}
+        assert(retained.GPREGRET[1]==CLEANUP_CHARGING_OFF_MARKER);
+    }
+    std::puts("PASS: cable changes during shutdown request an off-mode boot");
+    reset();power_manager.in_startup=false;power_manager.rail_ready=true;
+    fuel_gauge.voltage_value=2.7f;fuel_gauge.status.SYSDWN=true;usb_tick();
+    assert(shutdown_requests==1 && !retained.GPREGRET[0] && cd_high);
+    try {PowerManager::power_down_work_handler(nullptr);assert(false);}
+    catch (Shutdown mode) {assert(mode==Shutdown::Reboot);}
+    assert(retained.GPREGRET[1]==CLEANUP_CHARGING_OFF_MARKER);
+    power_manager.in_startup=true;power_manager.power_on=false;
+    assert(!power_manager.check_battery() && !cd_high && power_manager.precharging);
+    reset();power_manager.in_startup=false;power_manager.rail_ready=true;
+    fuel_gauge.voltage_value=2.7f;usb_tick();
+    fuel_gauge.status.SYSDWN=true;usb_tick();
+    assert(!shutdown_requests && !cd_high && retained.GPREGRET[0]==PRECHARGE_GUARD);
+    PowerManager::power_down_work_handler(nullptr); // stale request
+    usb_power=false;PowerManager::power_good_callback(nullptr,nullptr,0);
+    PowerManager::fuel_gauge_work_handler(nullptr);
+    assert(shutdown_requests==1 && !retained.GPREGRET[0]);
+    try {PowerManager::power_down_work_handler(nullptr);assert(false);}
+    catch (Shutdown mode) {assert(mode==Shutdown::Off);}
+    std::puts("PASS: SYSDWN preserves recovery on USB and shuts down on battery");
+}
 int main() {
+    shutdown_tests();
     for (uint8_t imu : {0x68,0x69,0x00}) recovery_tests(imu);
     std::puts("PASS: voltage gates, recovery, both timers, persistent fault until USB removal and retry");
     for (uint8_t imu : {0x68,0x69,0x00}) {

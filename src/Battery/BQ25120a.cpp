@@ -78,19 +78,12 @@ int BQ25120a::set_wakeup_int() {
                 return -1;
         }
 
-        ret = gpio_pin_interrupt_configure_dt(&pg_pin, GPIO_INT_LEVEL_ACTIVE);
-        if (ret != 0) {
-                LOG_ERR("Failed to setup interrupt on PG.\n");
-                return ret;
-        }
-
-        ret = gpio_pin_interrupt_configure_dt(&int_pin, GPIO_INT_LEVEL_ACTIVE);
-        if (ret != 0) {
-                LOG_ERR("Failed to setup interrupt on INT.\n");
-                return ret;
-        }
-
-        return 0;
+        const int pg = gpio_pin_interrupt_configure_dt(&pg_pin, GPIO_INT_LEVEL_ACTIVE);
+        const int button = gpio_pin_interrupt_configure_dt(&int_pin, GPIO_INT_LEVEL_ACTIVE);
+        if (pg) LOG_WRN("USB wake unavailable: %d", pg);
+        if (button) LOG_WRN("Button wake unavailable: %d", button);
+        // Require at least one way for the user to wake from System OFF.
+        return pg && button ? pg : 0;
 }
 
 bool BQ25120a::readReg(uint8_t reg, uint8_t * buffer, uint16_t len) {

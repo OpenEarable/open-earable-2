@@ -105,7 +105,10 @@ void PowerManager::power_good_callback(const struct device *dev, struct gpio_cal
 
 void PowerManager::power_down_work_handler(struct k_work * work) {
 	ARG_UNUSED(work);
-	power_manager.power_down();
+    // A queued low-battery shutdown may race USB insertion.
+    if (battery_controller.power_connected() && power_manager.precharging &&
+        !battery_controller.session_stopped()) return;
+    power_manager.power_down(false, true);
 }
 
 void PowerManager::charge_ctrl_work_handler(struct k_work * work) {
@@ -180,14 +183,6 @@ void PowerManager::fuel_gauge_work_handler(struct k_work * work) {
 
     power_manager.get_battery_status(status);
 
-    // full discharge
-    //if (bat.FD) k_work_reschedule(&power_manager.power_down_work, K_NO_WAIT);
-    if (power_manager.power_on && bat.SYSDWN) {
-        LOG_WRN("Battery reached system down voltage.");
-        if (power_manager.rail_ready) k_work_reschedule(&power_manager.power_down_work, K_NO_WAIT);
-        else power_manager.power_on = false;
-    }
-
     float current;
     float target_current;
     float voltage;
@@ -202,6 +197,14 @@ void PowerManager::fuel_gauge_work_handler(struct k_work * work) {
     const int fault = (charging_state == 3 || check_uvlo) ? battery_controller.read_fault() : 0;
     if (connected) power_manager.update_charging(bat, control, fault);
     else power_manager.pause_precharge();
+    if (power_manager.power_on && bat.valid && bat.SYSDWN) {
+        // Never interrupt an active USB recovery with our own reset. On
+        // battery, SYSDWN must still power off even if recovery was active.
+        if (power_manager.in_startup) power_manager.power_on = false;
+        else if (!connected || !power_manager.precharging || battery_controller.session_stopped()) {
+            k_work_reschedule(&power_manager.power_down_work, K_NO_WAIT);
+        }
+    }
     if (!connected && (charging_state == 1 || charging_state == 2)) charging_state = 0;
     gauge_status gs;
 
@@ -667,7 +670,11 @@ void PowerManager::update_charging(const bat_status &bat, uint8_t control, int f
         battery_controller.stop_charge_session();
     }
 
+    // If the running app must shut down, let the charging-only boot start
+    // the first attempt. Otherwise the reboot would trip PRECHARGE_GUARD.
+    const bool shutdown_pending = !in_startup && power_on && bat.SYSDWN && !precharging;
     charging_disabled = battery_controller.session_stopped() || !bat.valid || bat.CHGINH ||
+                        (low && shutdown_pending) ||
                         (fault < 0 && !low) ||
                         !valid_v || !valid_t ||
                         battery_profile_charge_current(&_battery_settings, voltage, temp) <= 0.0f;
@@ -835,7 +842,19 @@ int PowerManager::clear_bonds_and_power_down() {
 }
 
 int PowerManager::power_down(bool fault, bool stay_off_while_charging) {
-    int ret;
+    // Arm wake sources before tearing down the running application. A
+    // missing gauge interrupt must not leave the device half shut down.
+    const bool started_on_usb = battery_controller.power_connected();
+    if (!started_on_usb) {
+        check_usb_session();
+        int ret = battery_controller.set_wakeup_int();
+        if (ret != 0) {
+            power_on = true;
+            return ret;
+        }
+        if (fuel_gauge.set_wakeup_int() != 0) LOG_WRN("Gauge wake unavailable");
+        battery_controller.enter_high_impedance();
+    }
 
     // disconnect devices
     uint8_t data = BT_HCI_ERR_REMOTE_USER_TERM_CONN;
@@ -852,23 +871,6 @@ int PowerManager::power_down(bool fault, bool stay_off_while_charging) {
     }
 
     stop_sensor_manager();
-
-    bool charging = battery_controller.power_connected();
-
-    if (!charging) {
-        check_usb_session();
-        ret = battery_controller.set_wakeup_int();
-        if (ret != 0) return ret;
-
-        ret = fuel_gauge.set_wakeup_int();
-        if (ret != 0) return ret;
-        
-        // check battery good
-        //if (!fault) ret = power_switch.set_wakeup_int();
-        //if (ret != 0) return ret;
-
-        battery_controller.enter_high_impedance();
-    }
 
     //TODO: prevent crashing with bt_disable (does not wake up)
     /*ret = bt_disable();
@@ -894,8 +896,11 @@ int PowerManager::power_down(bool fault, bool stay_off_while_charging) {
     // turn off error led
 	gpio_pin_set_dt(&error_led, 0);
 
-    if (charging) {
-        if (stay_off_while_charging) {
+    const bool usb_now = battery_controller.power_connected();
+    if (started_on_usb || usb_now) {
+        // A cable change during teardown requires a fresh boot to arm the
+        // right wake sources. Do not start the full app on that reset.
+        if (stay_off_while_charging || started_on_usb != usb_now) {
             NRF_POWER->GPREGRET[1] = CLEANUP_CHARGING_OFF_MARKER;
         }
         //NVIC_SystemReset();

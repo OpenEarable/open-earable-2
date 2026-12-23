@@ -129,10 +129,12 @@ python3 tests/host/battery_control/run.py
 They compile the production BQ25120A, BQ27220 and TWIM drivers with simulated
 RTOS and I2C boundaries. The host tests exercise the charging, battery update,
 MCUboot, gauge configuration and IMU probe functions. Cases include missed
-USB events, profile retries, thermal inhibition and recovery, legacy
-low-voltage behavior, charger timer faults, concurrent access to the bus,
+USB events, delayed VBUS removal, profile retries, thermal inhibition,
+precharge pauses and timeouts, concurrent access to the bus,
 3.3 V readback and sensor power-on timing. These tests exercise firmware
-decisions. Physical charge current and cell protection need bench verification.
+decisions including button, auto-off and low-battery shutdown up to the
+System OFF or reboot call. Verify wake sources, sleep current, physical
+charge current and cell protection on the bench.
 
 The `pair_discovery` host regression feeds the production advertising payload
 to the production peer scanner, checks both sides derive the same pair ID,
