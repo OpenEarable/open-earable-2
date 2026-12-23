@@ -845,6 +845,14 @@ int PowerManager::power_down(bool fault, bool stay_off_while_charging) {
     // missing gauge interrupt must not leave the device half shut down.
     const bool started_on_usb = battery_controller.power_connected();
     if (!started_on_usb) {
+        // System OFF would cancel the delayed PG recheck. Let VBUS settle
+        // before retaining a stopped attempt across the next USB insertion.
+        if (NRF_POWER->GPREGRET[0] == PRECHARGE_GUARD) {
+            for (int i = 0; i < 4 && !battery_controller.power_connected(); ++i) {
+                if (!(nrf_usbreg_status_get(NRF_USBREGULATOR) & NRF_USBREG_STATUS_VBUSDETECT_MASK)) break;
+                k_msleep(25);
+            }
+        }
         check_usb_session();
         int ret = battery_controller.set_wakeup_int();
         if (ret != 0) {

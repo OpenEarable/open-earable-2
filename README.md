@@ -242,7 +242,9 @@ remains active and can stop precharge earlier (nominally 18 minutes with
 the default three-hour fast-charge timer). A timeout produces a solid red
 fault indication when the LED is available. When PG falls first, the application
 rechecks VBUS until removal is confirmed or PG returns. A confirmed removal
-clears the session. The PG interrupt holds CD high on insertion until a fresh
+clears the session. Before System OFF, a pending attempt gets up to 100 ms
+for VBUS to fall after PG. If VBUS remains present, the guard stays set.
+The PG interrupt holds CD high on insertion until a fresh
 battery check. A CPU reset during recovery conservatively
 stops that attempt while the retention register survives.
 

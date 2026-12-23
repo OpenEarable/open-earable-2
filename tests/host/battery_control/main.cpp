@@ -56,8 +56,12 @@ static void k_timer_stop(k_timer *t){t->deadline=-1;}
 #define K_MSEC(x) (x)
 static struct {uint32_t GPREGRET[2];} retained,*NRF_POWER=&retained;
 static bool vbus_present=false;
+static int64_t vbus_removed_at=-1;
 enum {NRF_USBREGULATOR,NRF_USBREG_STATUS_VBUSDETECT_MASK=1};
-static int nrf_usbreg_status_get(int){return vbus_present;}
+static int nrf_usbreg_status_get(int){
+    if(vbus_removed_at>=0 && k_uptime_get()>=vbus_removed_at)vbus_present=false;
+    return vbus_present;
+}
 #define K_SECONDS(x) (x)
 #define K_NO_WAIT 0
 #define CONFIG_BATTERY_CHARGE_CONTROLLER_FAST_INTERVAL_SECONDS 1
@@ -199,7 +203,7 @@ static void reset() {
     usb_power=true;cd_high=true;lsctrl_high=true;
     assert(battery_controller.begin()==0 && cd_high);
     power_manager.power_on=true;power_manager.charging_disabled=true;
-    retained={};vbus_present=false;power_manager.usb_removed=false;
+    retained={};vbus_present=false;vbus_removed_at=-1;power_manager.usb_removed=false;
     power_manager.precharge_start=-1;power_manager.precharging=false;
     power_manager.precharge_enabled_since=-1;power_manager.precharge_enabled_ms=0;
     power_manager.profile_pending=true;power_manager.precharge_timer={};
@@ -397,6 +401,19 @@ static void shutdown_tests() {
         assert(retained.GPREGRET[1]==CLEANUP_CHARGING_OFF_MARKER);
     }
     std::puts("PASS: cable changes during shutdown request an off-mode boot");
+    for (int lag : {0, 40, 100, 1000}) {
+        reset();vbus_present=true;power_manager.power_on=false;
+        fuel_gauge.voltage_value=2.7f;usb_tick();PowerManager::precharge_timeout(nullptr);
+        const auto start=k_uptime_get();
+        usb_power=false;vbus_removed_at=start+lag;
+        PowerManager::power_good_callback(nullptr,nullptr,0);
+        try {power_manager.power_down();assert(false);}
+        catch (Shutdown mode) {assert(mode==Shutdown::Off);}
+        assert(k_uptime_get()-start==(lag==0?0:lag==40?50:100));
+        assert(bool(retained.GPREGRET[0])==(lag>100));
+        assert(cd_high==(lag>100));
+    }
+    std::puts("PASS: System OFF observes late VBUS removal and never waits indefinitely");
     reset();power_manager.in_startup=false;power_manager.rail_ready=true;
     fuel_gauge.voltage_value=2.7f;fuel_gauge.status.SYSDWN=true;usb_tick();
     assert(shutdown_requests==1 && !retained.GPREGRET[0] && cd_high);
