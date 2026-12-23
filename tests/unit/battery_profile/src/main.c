@@ -57,9 +57,8 @@ void test_temperature_bounds_match_each_profile(void)
 void test_all_profiles_limit_recovery_above_two_volts_only(void)
 {
     const uint8_t addresses[] = {0, 0x68, 0x69};
-    const float precharge[] = {4.5f, 6.0f, 6.0f};
-    /* For Grepow, 6 mA plus 10% charger tolerance gives 6.6 mA. */
-    const float upper_ma[] = {108 * .05f, 105 * .07f, 6.0f * 1.1f};
+    const float precharge[] = {4.5f, 6.0f, 4.5f};
+    const float upper_ma[] = {108 * .05f, 105 * .07f, 108 * .05f};
     for (unsigned int i = 0; i < sizeof(addresses); i++) {
         const struct battery_settings *s = &battery_profile_for_imu(addresses[i])->settings;
         TEST_ASSERT_EQUAL_FLOAT(0.0f, battery_profile_charge_current(s, 1.99f, 25.0f));
@@ -70,6 +69,7 @@ void test_all_profiles_limit_recovery_above_two_volts_only(void)
         TEST_ASSERT_EQUAL_FLOAT(0.0f, battery_profile_charge_current(s, 2.7f, 46.0f));
         TEST_ASSERT_EQUAL_FLOAT(s->i_charge, battery_profile_charge_current(s, 3.0f, 25.0f));
         TEST_ASSERT_TRUE(s->i_precharge * 1.1f <= upper_ma[i]);
+        if (addresses[i] == 0x69) TEST_ASSERT_TRUE(s->i_precharge * 0.9f >= 111 * .02f);
     }
 }
 

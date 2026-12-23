@@ -206,7 +206,7 @@ static void recovery_tests(uint8_t imu) {
     reset();power_manager._battery_settings=settings;
     power_manager.configure_charger_for_startup();
     fuel_gauge.voltage_value=2.4f;
-    fuel_gauge.current_ma=imu==0x00?4.f:6.f;
+    fuel_gauge.current_ma=imu==0x68?6.f:4.f;
     fuel_gauge.voltage_valid=false;
     regs[0]=0xc0;regs[1]=0x20;
     usb_tick();assert(cd_high);
@@ -215,7 +215,7 @@ static void recovery_tests(uint8_t imu) {
     const int64_t start=power_manager.precharge_start;
     const int64_t deadline=power_manager.precharge_timer.deadline;
     assert(deadline-start>=1800000 && deadline-start<1800010);
-    assert(regs[4]==(imu==0x00?0x22:0x82));
+    assert(regs[4]==(imu==0x68?0x82:0x22));
     clock_us=(start+600000)*1000;
     fuel_gauge.status.CHGINH=true;
     usb_tick();assert(cd_high);
@@ -385,8 +385,8 @@ int main() {
         configured();assert(!power_manager.check_battery() && !cd_high);
         power_manager.last_charging_state=0;usb_tick();
         assert(!cd_high && power_manager.precharging);
-        assert(battery_controller.read_termination_control().mAh==(address==0x00?4.5f:6.f));
-        assert(battery_controller.read_charging_control().mAh==(address==0x00?5.f:6.f));
+        assert(battery_controller.read_termination_control().mAh==(address==0x68?6.f:4.5f));
+        assert(battery_controller.read_charging_control().mAh==(address==0x68?6.f:5.f));
         assert(std::fabs(battery_controller.read_battery_voltage_control()-power_manager._battery_settings.u_term)<0.005f);
     }
     reset();configured();fuel_gauge.temperature_value=46.0f;
