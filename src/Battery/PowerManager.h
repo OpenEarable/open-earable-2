@@ -55,6 +55,8 @@ private:
     static struct k_timer precharge_timer;
     std::atomic<bool> usb_removed{false};
     std::atomic<bool> in_startup{true};
+    bool first_voltage_pending = true;
+    int64_t confirm_zero_at = 0;
     int64_t precharge_start = -1;
     int64_t precharge_enabled_since = -1;
     int64_t precharge_enabled_ms = 0;

@@ -677,6 +677,19 @@ void PowerManager::update_charging(const bat_status &bat, uint8_t control, int f
     const float voltage = fuel_gauge.voltage(&valid_v);
     const float temp = fuel_gauge.temperature(&valid_t);
     const int64_t now = k_uptime_get();
+    // The first USB worker can reread the startup zero immediately. Keep CD
+    // inhibited and require a ready gauge before accepting the next sample.
+    if (in_startup && first_voltage_pending && valid_v) {
+        if (voltage == 0.0f) {
+            if (!confirm_zero_at) confirm_zero_at = now + 1000;
+            if (now < confirm_zero_at) {
+                valid_v = false;
+                gauge_check_pending = true;
+            }
+        }
+        first_voltage_pending = !valid_v;
+    }
+
     // BAT_UVLO can persist 150 mV above the selected voltage. Until it clears,
     // IPRETERM still controls precharge, so keep the low current and timer.
     const bool hardware_precharge = fault < 0 ? precharging : (fault & BIT(5)) != 0;

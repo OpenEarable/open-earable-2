@@ -206,9 +206,12 @@ USB precharge starts with valid measurements above 2.00 V if the gauge reads
 below 3.00 V or the charger reports battery undervoltage (`BAT_UVLO`).
 The application holds CD high at or below 2.00 V, during an invalid
 measurement, or while the current settings are unconfirmed. It retries the
-measurements and configuration on USB. A confirmed reading at or below
-2.00 V stops that USB session. Both manufacturers prohibit charging a cell
-that has previously fallen below 2.00 V. The firmware cannot detect the
+measurements and configuration on USB. If the first voltage at startup is
+exactly 0 V, charging stays off until the gauge is ready and voltage is
+read again. A second zero confirms the cutoff only after at least one
+second. A positive voltage at or below 2.00 V or a zero after a nonzero
+reading stops the USB session immediately. Both manufacturers prohibit
+charging a cell that has previously fallen below 2.00 V. The firmware cannot detect the
 cell's minimum voltage while unpowered. The pack must provide that protection.
 
 | Profile | IPRETERM during recovery | ICHG during recovery | Normal IPRETERM |

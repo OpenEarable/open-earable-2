@@ -99,6 +99,8 @@ struct PowerManager {
     static k_timer precharge_timer;
     std::atomic<bool> usb_removed{false};
     std::atomic<bool> in_startup{true};
+    bool first_voltage_pending=true;
+    int64_t confirm_zero_at=0;
     int64_t precharge_start=-1;
     int64_t precharge_enabled_since=-1,precharge_enabled_ms=0;
     bool precharging=false,profile_pending=true;
@@ -204,6 +206,7 @@ static void reset() {
     assert(battery_controller.begin()==0 && cd_high);
     power_manager.power_on=true;power_manager.charging_disabled=true;
     power_manager.resume_update=false;
+    power_manager.first_voltage_pending=true;power_manager.confirm_zero_at=0;
     retained={};vbus_present=false;vbus_removed_at=-1;power_manager.usb_removed=false;
     power_manager.precharge_start=-1;power_manager.precharging=false;
     power_manager.precharge_enabled_since=-1;power_manager.precharge_enabled_ms=0;
@@ -226,6 +229,50 @@ static void configured() {
 static void usb_tick() {
     power_manager.charge_task();
     PowerManager::fuel_gauge_work_handler(nullptr);
+}
+static void startup_zero_tests(uint8_t imu) {
+    const auto &settings=battery_profile_for_imu(imu)->settings;
+    fuel_gauge.state={};
+    for (bool ready : {false,true}) {
+        reset();power_manager._battery_settings=settings;
+        fuel_gauge.state.INITCOMP=ready;
+        fuel_gauge.voltage_value=0;
+        power_manager.configure_charger_for_startup();
+        assert(!power_manager.check_battery());
+        usb_tick(); // The first worker may immediately see the same register.
+        assert(cd_high && !battery_controller.session_stopped() && !retained.GPREGRET[0]);
+        assert(!power_manager.precharging && power_manager.precharge_start<0);
+        clock_us+=1000000;fuel_gauge.voltage_value=2.7f;
+        if (!ready) {
+            usb_tick();assert(cd_high && !battery_controller.session_stopped());
+            fuel_gauge.state.INITCOMP=true;
+        }
+        usb_tick();
+        assert(!cd_high && power_manager.precharging);
+        assert(battery_controller.read_termination_control().mAh==settings.i_precharge);
+        fuel_gauge.voltage_value=0;usb_tick();
+        assert(cd_high && battery_controller.session_stopped());
+    }
+    reset();power_manager._battery_settings=settings;
+    fuel_gauge.voltage_value=0;usb_tick();
+    clock_us+=1000000;usb_tick();
+    assert(cd_high && battery_controller.session_stopped() && retained.GPREGRET[0]==PRECHARGE_GUARD);
+    fuel_gauge.voltage_value=2.7f;usb_tick();assert(cd_high);
+    for (float v : {0.001f,1.99f,2.0f}) {
+        reset();power_manager._battery_settings=settings;
+        fuel_gauge.voltage_value=v;usb_tick();
+        assert(cd_high && battery_controller.session_stopped());
+    }
+    reset();power_manager._battery_settings=settings;
+    fuel_gauge.voltage_value=0;regs[0]=0xc8;usb_tick();
+    assert(cd_high && battery_controller.session_stopped());
+    reset();power_manager._battery_settings=settings;
+    power_manager.in_startup=false;fuel_gauge.voltage_value=0;usb_tick();
+    assert(cd_high && battery_controller.session_stopped());
+    reset();power_manager._battery_settings=settings;
+    fuel_gauge.voltage_value=0;usb_tick();
+    fuel_gauge.voltage_value=2.0f;usb_tick();
+    assert(cd_high && battery_controller.session_stopped());
 }
 static void recovery_tests(uint8_t imu) {
     const auto &settings=battery_profile_for_imu(imu)->settings;
@@ -468,6 +515,8 @@ static void update_start_tests() {
     std::puts("PASS: resume only a pending update after a valid check in the same USB session");
 }
 int main() {
+    for (uint8_t imu : {0x68,0x69,0x00}) startup_zero_tests(imu);
+    std::puts("PASS: retry an initial zero without bypassing the gauge, voltage cutoff or timer");
     update_start_tests();
     shutdown_tests();
     for (uint8_t imu : {0x68,0x69,0x00}) recovery_tests(imu);
