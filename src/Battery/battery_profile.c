@@ -19,14 +19,14 @@ static const struct battery_profile varta = {
 
 /* Grepow pack design guideline, 2026-07-16: 111 mAh typical, 108 mAh
  * minimum; 4.20 V; 111 mA max charge/discharge; 3.0 V discharge cutoff;
- * charge at 0..45 C. Cell specification §10.3.3 limits precharge to
- * 0.02–0.05 C. Allow for the charger's ±10% and 108 mAh minimum.
+ * charge at 0..45 C. The 6 mA precharge setting exceeds the 0.05 C limit
+ * in cell spec §10.3.3 and can reach 6.6 mA with charger tolerance.
  */
 static const struct battery_profile grepow = {
     .name = "Grepow GRP1454M1",
     .settings = {
         .u_nominal = 3.7f, .u_term = 4.2f, .u_vlo = 3.0f,
-        .u_charge_prevent = 2.0f, .i_precharge = 4.5f,
+        .u_charge_prevent = 2.0f, .i_precharge = 6.0f,
         .i_term = 10.0f, .i_charge = 90.0f, .i_max = 200.0f,
         .capacity = 111.0f,
         .temp_min = 0.0f, .temp_fast_min = 15.0f,

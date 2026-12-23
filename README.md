@@ -213,15 +213,18 @@ cell's minimum voltage while unpowered. The pack must provide that protection.
 | Profile | IPRETERM during recovery | ICHG during recovery | Normal IPRETERM |
 | --- | --- | --- | --- |
 | VARTA CP1454 A4X | 6 mA | 6 mA | 10 mA |
-| Grepow GRP1454M1 and unknown board | 4.5 mA | 5 mA | 10 mA |
+| Grepow GRP1454M1 | 6 mA | 6 mA | 10 mA |
+| Unknown board | 4.5 mA | 5 mA | 10 mA |
 
 The BQ25120A uses the same register for precharge and termination.
 Both current settings are limited during recovery so that leaving hardware
-UVLO cannot immediately start fast charging. The limits account for the
-[charger tolerances](https://www.ti.com/lit/ds/symlink/bq25120a.pdf#page=9),
-[VARTA's 0.01–0.07 C range](https://www.varta-ag.com/fileadmin/varta/industry/downloads/products/lithium-ion-cells/CoinPower_Handling_Precautions_and_Prohibitions.pdf#page=3)
-and the Grepow GRP1454M1 bare-cell specification (2025-11-13, sections
-10.3.3 and 10.3.5, 0.02–0.05 C). The fallback uses the lower limits.
+UVLO cannot immediately start fast charging. With the
+[charger's ±10% precharge tolerance](https://www.ti.com/lit/ds/symlink/bq25120a.pdf#page=9),
+a 6 mA setting can deliver 5.4–6.6 mA. This fits
+[VARTA's 0.01–0.07 C range](https://www.varta-ag.com/fileadmin/varta/industry/downloads/products/lithium-ion-cells/CoinPower_Handling_Precautions_and_Prohibitions.pdf#page=3).
+The Grepow GRP1454M1 bare-cell specification (2025-11-13, section 10.3.3)
+specifies 0.02–0.05 C. At 108 mAh the upper limit is 5.4 mA.
+The 6 mA precharge setting exceeds that limit.
 
 The first recovery attempt starts a 30-minute window. Normal charging resumes
 after 15 minutes or more once the cell measures at least 3.00 V and all
@@ -241,7 +244,7 @@ is specified from 2.45 V. Operation below that voltage requires hardware
 validation. Confirm pack protection and the retry procedure with the cell
 suppliers. Investigate failed recovery before reconnecting a pack.
 
-The Grepow limits come from the manufacturer's GRP1454M1 1C pack design
+The normal Grepow charge and discharge limits come from the GRP1454M1 1C pack design
 guideline dated 2026-07-16. Its 111 mA discharge limit is separate from the
 charger's 200 mA USB input limit; the gauge overload setting is not a physical
 battery current limiter. The shared fuel-gauge CEDV coefficients have not been
