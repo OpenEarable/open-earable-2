@@ -152,7 +152,7 @@ void PowerManager::battery_controller_work_handler(struct k_work * work) {
         power_manager.power_on = !power_manager.power_on;
         //LOG_INF("Power on: %i", power_manager.power_on);
 
-        if (!power_manager.power_on && power_manager.rail_ready) power_manager.power_down();
+        if (!power_manager.power_on && power_manager.rail_ready) power_manager.power_down(false, true);
     }
 
 }

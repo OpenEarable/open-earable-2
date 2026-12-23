@@ -394,6 +394,12 @@ static void shutdown_tests() {
     assert(power_manager.power_down()==-EIO && !stopped_sensors && !suspended);
     fail_irq_pin=0;
     std::puts("PASS: button, SYSDWN and auto-off enter System OFF with a usable wake source");
+    reset();usb_power=vbus_present=true;power_manager.rail_ready=true;power_manager.in_startup=false;
+    regs[8]=1; // WAKE2 while the application is running on USB.
+    try {PowerManager::battery_controller_work_handler(nullptr);assert(false);}
+    catch (Shutdown mode) {assert(mode==Shutdown::Reboot);}
+    assert(retained.GPREGRET[1]==CLEANUP_CHARGING_OFF_MARKER);
+    std::puts("PASS: power button on USB requests a charging-only boot");
     for(int attach : {0,1}) {
         reset();usb_power=!attach;change_usb=attach;
         try {power_manager.power_down();assert(false);}
