@@ -149,6 +149,7 @@ void PowerManager::battery_controller_work_handler(struct k_work * work) {
     }
 
     if (state.wake_2) {
+        power_manager.resume_update = false;
         power_manager.power_on = !power_manager.power_on;
         //LOG_INF("Power on: %i", power_manager.power_on);
 
@@ -196,6 +197,16 @@ void PowerManager::fuel_gauge_work_handler(struct k_work * work) {
     const int fault = (charging_state == 3 || connected) ? battery_controller.read_fault() : 0;
     if (connected) power_manager.update_charging(bat, control, fault);
     else power_manager.pause_precharge();
+    // Use this fresh battery check. Some charger fault bits clear on read.
+    if (power_manager.resume_update && power_manager.in_startup && connected &&
+        power_manager.rail_ready && bat.valid && !bat.SYSDWN &&
+        !power_manager.charging_disabled && !power_manager.precharging &&
+        !battery_controller.charge_inhibited() && !battery_controller.session_stopped() &&
+        battery_controller.power_connected() && !power_manager.usb_removed &&
+        power_manager.resume_update.exchange(false)) {
+        LOG_INF("Battery check passed, resuming update startup");
+        power_manager.power_on = true;
+    }
     if (power_manager.power_on && bat.valid && bat.SYSDWN) {
         // Never interrupt an active USB recovery with our own reset. On
         // battery, SYSDWN must still power off even if recovery was active.
@@ -471,6 +482,9 @@ int PowerManager::begin() {
     }
 
     bool gauge_setup_failed = false;
+#ifdef CONFIG_BOOTLOADER_MCUBOOT
+    const bool unconfirmed_image = !boot_is_img_confirmed();
+#endif
     bool battery_condition;
     {
         TWIMLock battery_lock(I2C1);
@@ -488,7 +502,7 @@ int PowerManager::begin() {
             setup_fuel_gauge |= std::fabs(fuel_gauge.charge_current() - _battery_settings.i_charge) > 0.5f;
         }
     #if defined(CONFIG_BOOTLOADER_MCUBOOT) && defined(CONFIG_SETUP_FUEL_GAUGE)
-        setup_fuel_gauge |= !boot_is_img_confirmed();
+        setup_fuel_gauge |= unconfirmed_image;
     #endif
         // Finish the unseal/configuration sequence before charge_ctrl_delayable can read the gauge.
         if (setup_fuel_gauge) {
@@ -504,6 +518,11 @@ int PowerManager::begin() {
     bool charging = battery_controller.power_connected();
 
     if (!battery_condition) {
+#ifdef CONFIG_BOOTLOADER_MCUBOOT
+        // Keep only an update's requested start, never a charging-only reboot.
+        resume_update = charging && power_on && unconfirmed_image &&
+                        (reset_reas & RESET_RESETREAS_SREQ_Msk) && !cleanup_charging_boot;
+#endif
         power_on = false;
         // LOG_ERR("Bad battery condition.");
         if (!charging){
@@ -635,6 +654,7 @@ void PowerManager::check_usb_session() {
         (battery_controller.power_connected() ||
          (nrf_usbreg_status_get(NRF_USBREGULATOR) & NRF_USBREG_STATUS_VBUSDETECT_MASK))) return;
 
+    resume_update = false;
     k_timer_stop(&precharge_timer);
     precharge_start = -1;
     precharge_enabled_since = -1;

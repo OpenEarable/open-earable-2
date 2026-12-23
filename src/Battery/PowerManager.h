@@ -47,6 +47,7 @@ private:
     void configure_3v3(int attempts);
     std::atomic<bool> rail_ready{false};
     std::atomic<bool> power_on{false};
+    std::atomic<bool> resume_update{false};
     void update_charging(const bat_status &bat, uint8_t control, int fault);
     void check_usb_session();
     void pause_precharge();

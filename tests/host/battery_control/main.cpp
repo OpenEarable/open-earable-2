@@ -91,7 +91,7 @@ struct PowerManager {
     bool gauge_ready();
     int setup_gauge();
     void configure_3v3(int);
-    std::atomic<bool> rail_ready{false},power_on{true};
+    std::atomic<bool> rail_ready{false},power_on{true},resume_update{false};
     void update_charging(const bat_status &bat,uint8_t control,int fault);
     void check_usb_session();
     void pause_precharge();
@@ -203,6 +203,7 @@ static void reset() {
     usb_power=true;cd_high=true;lsctrl_high=true;
     assert(battery_controller.begin()==0 && cd_high);
     power_manager.power_on=true;power_manager.charging_disabled=true;
+    power_manager.resume_update=false;
     retained={};vbus_present=false;vbus_removed_at=-1;power_manager.usb_removed=false;
     power_manager.precharge_start=-1;power_manager.precharging=false;
     power_manager.precharge_enabled_since=-1;power_manager.precharge_enabled_ms=0;
@@ -440,7 +441,34 @@ static void shutdown_tests() {
     catch (Shutdown mode) {assert(mode==Shutdown::Off);}
     std::puts("PASS: SYSDWN preserves recovery on USB and shuts down on battery");
 }
+static void update_start_tests() {
+    for (bool pending : {false,true}) {
+        reset();power_manager.power_on=false;power_manager.resume_update=pending;
+        power_manager.rail_ready=true;
+        fuel_gauge.voltage_valid=false;usb_tick();
+        assert(!power_manager.power_on && cd_high);
+        fuel_gauge.voltage_valid=true;fuel_gauge.status.SYSDWN=true;usb_tick();
+        assert(!power_manager.power_on);
+        fuel_gauge.status.SYSDWN=false;usb_tick();
+        assert(power_manager.power_on==pending && !power_manager.resume_update && !cd_high);
+    }
+    reset();power_manager.power_on=false;power_manager.resume_update=true;
+    usb_tick();assert(!power_manager.power_on); // 3V3 still unavailable
+    power_manager.rail_ready=true;fuel_gauge.voltage_value=2.4f;usb_tick();
+    assert(power_manager.precharging && !power_manager.power_on);
+    PowerManager::precharge_timeout(nullptr);usb_tick();
+    assert(!power_manager.power_on && cd_high);
+    usb_power=false;PowerManager::power_good_callback(nullptr,nullptr,0);
+    usb_power=true;PowerManager::power_good_callback(nullptr,nullptr,0);
+    fuel_gauge.voltage_value=3.8f;usb_tick();
+    assert(!power_manager.power_on && !power_manager.resume_update && !cd_high);
+    reset();power_manager.power_on=false;power_manager.resume_update=true;
+    regs[8]=1;PowerManager::battery_controller_work_handler(nullptr);
+    assert(power_manager.power_on && !power_manager.resume_update);
+    std::puts("PASS: resume only a pending update after a valid check in the same USB session");
+}
 int main() {
+    update_start_tests();
     shutdown_tests();
     for (uint8_t imu : {0x68,0x69,0x00}) recovery_tests(imu);
     std::puts("PASS: voltage gates, recovery, both timers, persistent fault until USB removal and retry");
