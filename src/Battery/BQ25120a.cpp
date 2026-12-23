@@ -186,27 +186,30 @@ void BQ25120a::setup(const battery_settings &_battery_settings, bool reduced_cur
         const uint8_t term = write_termination_control(precharge ? _battery_settings.i_precharge :
                                                       _battery_settings.i_term);
         const uint8_t input = write_uvlo_ilim(params);
+        _expected = {voltage, charge, term, input};
+        const bool matches = profile_matches();
+        _retry_setup = _io_error || !matches;
+        if (!_retry_setup) _profile_exceeded = false;
+        else LOG_WRN("Charger profile not confirmed, retrying on USB");
 
+        enter_high_impedance();
+}
+
+bool BQ25120a::profile_matches() {
+        TWIMLock lock(*_i2c);
         // Compare encoded values, including the 45 mA request rounded to 40 mA.
-        // A dropped write can leave an earlier, higher voltage or current active.
-        uint8_t v = 0, c = 0, t = 0, i = 0;
+        uint8_t v = 0, c = 0, t = 0, i = 0, ts = 0;
         const bool got_v = readReg(registers::BAT_VOL_CTRL, &v, 1);
         const bool got_c = readReg(registers::CHARGE_CTRL, &c, 1);
         const bool got_t = readReg(registers::TERM_CTRL, &t, 1);
-        readReg(registers::ILIM_UVLO, &i, 1);
-        const uint8_t ts = read_ts_fault();
-        _retry_setup = _io_error || v != voltage || c != charge || t != term ||
-                       (i & 0x3f) != input || (ts & 0x80);
-        if ((got_v && (v >> 1) > (voltage >> 1)) ||
-            (got_c && (c >> 2) > (charge >> 2)) ||
-            (got_t && (t >> 2) > (term >> 2))) {
+        if ((got_v && (v >> 1) > (_expected.voltage >> 1)) ||
+            (got_c && (c >> 2) > (_expected.charge >> 2)) ||
+            (got_t && (t >> 2) > (_expected.term >> 2))) {
                 _profile_exceeded = true;
-        } else if (!_retry_setup) {
-                _profile_exceeded = false;
         }
-        if (_retry_setup) LOG_WRN("Charger profile not confirmed, retrying on USB");
-
-        enter_high_impedance();
+        return got_v && got_c && got_t && v == _expected.voltage && c == _expected.charge &&
+               t == _expected.term && readReg(registers::ILIM_UVLO, &i, 1) &&
+               (i & 0x3f) == _expected.input && readReg(registers::TS_FAULT, &ts, 1) && !(ts & 0x80);
 }
 
 uint8_t BQ25120a::read_charging_state() {

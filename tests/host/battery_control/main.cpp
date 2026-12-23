@@ -529,6 +529,23 @@ int main() {
     fail_read=-1;usb_tick();
     assert(!cd_high && !battery_controller.needs_setup());
     std::puts("PASS: failed, dropped and unreadable profile writes retry and clear retained settings on USB");
+    for (uint8_t imu : {0x68,0x69,0x00}) {
+        for (int reg : {2,3,4,5,9}) {
+            reset();regs[0]=0x40;power_manager._battery_settings=battery_profile_for_imu(imu)->settings;
+            usb_tick();assert(!cd_high && !power_manager.profile_pending);
+            const auto expected=regs[reg];
+            regs[reg]^=reg==2 ? 0x80 : 0x02; // Keep STAT at Charging across the fault.
+            drop_write=reg;usb_tick();assert(cd_high);
+            drop_write=-1;usb_tick();
+            assert(!cd_high && regs[reg]==expected && !battery_controller.needs_setup());
+        }
+    }
+    reset();regs[0]=0x40;usb_tick();
+    fuel_gauge.voltage_value=3.10f;regs[1]=0x20;usb_tick();
+    assert(power_manager.precharging && !cd_high && regs[4]==0x22);
+    regs[4]=0x92;usb_tick();
+    assert(power_manager.precharging && !cd_high && regs[4]==0x22);
+    std::puts("PASS: register drift and UVLO are detected without a Ready or fault transition");
     reset();configured();regs[0]=0xc0;regs[1]=0x20;
     power_manager.gauge_check_pending=true;
     fuel_gauge.voltage_valid=false;fuel_gauge.voltage_value=0;

@@ -235,7 +235,8 @@ can keep hardware precharge active above 3.00 V. A failed fault-register
 read delays normal charging and preserves any ongoing precharge.
 Temperature holds, failed profile checks and missing readings pause the
 15-minute minimum while the 30-minute window keeps running. The minimum
-tracks software permission to charge, not measured current. A timer interrupt blocks CD even if
+tracks software permission to charge. Measuring the actual current requires
+hardware instrumentation. A timer interrupt blocks CD even if
 the gauge is unavailable. The [IC safety timer](https://www.ti.com/lit/ds/symlink/bq25120a.pdf#page=25)
 remains active and can stop precharge earlier (nominally 18 minutes with
 the default three-hour fast-charge timer). A timeout produces a solid red
@@ -244,6 +245,13 @@ rechecks VBUS until removal is confirmed or PG returns. A confirmed removal
 clears the session. The PG interrupt holds CD high on insertion until a fresh
 battery check. A CPU reset during recovery conservatively
 stops that attempt while the retention register survives.
+
+On USB, the periodic charger task also checks the programmed profile while
+the chip reports charging. A mismatch requests a fresh setup. If the running
+app sees SYSDWN before starting recovery, the charging-only boot starts the
+attempt. An existing recovery can continue on USB without a SYSDWN reboot.
+On battery power, SYSDWN still requests System OFF. The button or USB must
+be available as a wake source before shutdown tears down the application.
 
 **Verify on a bench before deployment.** Use a battery simulator to check
 current, voltage measurement, CD timing and both timeout paths. The

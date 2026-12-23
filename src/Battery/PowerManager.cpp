@@ -193,8 +193,7 @@ void PowerManager::fuel_gauge_work_handler(struct k_work * work) {
     const bool connected = battery_controller.power_connected();
     uint8_t charging_state = control >> 6;
     // Share one fault read with the status display. Some flags clear on read.
-    const bool check_uvlo = connected && (power_manager.precharging || power_manager.profile_pending);
-    const int fault = (charging_state == 3 || check_uvlo) ? battery_controller.read_fault() : 0;
+    const int fault = (charging_state == 3 || connected) ? battery_controller.read_fault() : 0;
     if (connected) power_manager.update_charging(bat, control, fault);
     else power_manager.pause_precharge();
     if (power_manager.power_on && bat.valid && bat.SYSDWN) {
@@ -946,6 +945,12 @@ void PowerManager::charge_task() {
     // A reconnect or Ready status requests setup. The gauge worker selects
     // the current from fresh measurements, including on the first USB tick.
     if (last_charging_state.exchange(control >> 6) == 0) profile_pending = true;
+    // The IC can lose its registers without an observed Ready state.
+    if (!profile_pending && !battery_controller.needs_setup() && !battery_controller.profile_matches()) {
+        battery_controller.disable_charge();
+        pause_precharge();
+        profile_pending = true;
+    }
     if (profile_pending || battery_controller.needs_setup() || precharging || gauge_check_pending) {
         chrg_interval = K_SECONDS(CONFIG_BATTERY_CHARGE_CONTROLLER_FAST_INTERVAL_SECONDS);
     }

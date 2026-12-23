@@ -62,6 +62,7 @@ public:
     void setup(const battery_settings &_battery_settings, bool reduced_current = false,
                bool precharge = false);
     bool needs_setup() const { return _retry_setup; }
+    bool profile_matches();
 
     bool power_connected();
     void enter_high_impedance();
@@ -102,6 +103,9 @@ private:
     // Collect I/O errors for the regulator and charger setup transactions.
     bool _io_error = false;
     bool _retry_setup = false;
+    struct {
+        uint8_t voltage, charge, term, input;
+    } _expected{};
     bool _profile_exceeded = false;
     bool _pins_ready = false;
     bool _pg_irq_ready = false;
