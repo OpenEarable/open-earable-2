@@ -312,6 +312,11 @@ service.
 ## Battery States
 Battery states will overwrite LED connection states. All LED states can be manually overwritten via BLE service.
 
+On a fatal firmware error, the separate red error LED stays on and charging
+is inhibited while battery supervision is unavailable. Release the button if
+held, then press it to restart the Earable. Ordinary charger faults use the
+status indications below and do not enter this button wait.
+
 ### Charging States
 
 | LED State         | Description                                                                 |
