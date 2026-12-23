@@ -217,18 +217,20 @@ cell's minimum voltage while unpowered. The pack must provide that protection.
 | Profile | IPRETERM during recovery | ICHG during recovery | Normal IPRETERM |
 | --- | --- | --- | --- |
 | VARTA CP1454 A4X | 6 mA | 6 mA | 10 mA |
-| Grepow GRP1454M1 | 4.5 mA | 5 mA | 10 mA |
+| Grepow GRP1454M1 | 6 mA | 6 mA | 10 mA |
 | Unknown board | 4.5 mA | 5 mA | 10 mA |
 
 The BQ25120A uses the same register for precharge and termination.
 Both current settings are limited during recovery so that leaving hardware
-UVLO cannot immediately start fast charging. The Grepow GRP1454M1 bare-cell
-specification (2025-11-13, section 10.3.3) specifies 0.02–0.05 C. At the
-minimum capacity of 108 mAh the upper limit is 5.4 mA. Including the
-[charger tolerances](https://www.ti.com/lit/ds/symlink/bq25120a.pdf#page=9),
-the 4.5 mA precharge setting reaches at most 4.95 mA and the 5 mA ICHG
-setting reaches at most 5.25 mA. VARTA uses 6 mA within
-[its 0.01–0.07 C range](https://www.varta-ag.com/fileadmin/varta/industry/downloads/products/lithium-ion-cells/CoinPower_Handling_Precautions_and_Prohibitions.pdf#page=3).
+UVLO cannot immediately start fast charging. With the
+[charger's ±10% precharge tolerance](https://www.ti.com/lit/ds/symlink/bq25120a.pdf#page=9),
+a 6 mA setting can deliver 5.4–6.6 mA. This fits
+[VARTA's 0.01–0.07 C range](https://www.varta-ag.com/fileadmin/varta/industry/downloads/products/lithium-ion-cells/CoinPower_Handling_Precautions_and_Prohibitions.pdf#page=3).
+
+The Grepow GRP1454M1 bare-cell specification (2025-11-13, section 10.3.3)
+specifies 0.02–0.05 C, or at most 5.4 mA at the minimum capacity of 108 mAh.
+The 6 mA precharge setting exceeds that limit. Unidentified boards retain
+the lower limits shown in the table.
 
 The first recovery attempt starts a 30-minute window. Normal charging resumes
 after at least 15 minutes of enabled precharge once the cell measures at least 3.00 V, the charger
