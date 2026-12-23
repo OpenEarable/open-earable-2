@@ -3,6 +3,7 @@
 
 #include <zephyr/kernel.h>
 #include <zephyr/drivers/gpio.h>
+#include <atomic>
 
 #include <math.h>
 //#include <Wire.h>
@@ -57,19 +58,28 @@ public:
 
     void setup_ts_control();
 
-    /** Program the selected battery profile. I2C failures are logged. */
-    void setup(const battery_settings &_battery_settings);
+    /** Program the profile and check that the charger accepted it. */
+    void setup(const battery_settings &_battery_settings, bool reduced_current = false,
+               bool precharge = false);
+    bool needs_setup() const { return _retry_setup; }
+    bool profile_matches();
 
     bool power_connected();
     void enter_high_impedance();
     void exit_high_impedance();
     void disable_charge();
     void enable_charge();
+    void hold_on_usb_insert();
+    void begin_usb_check();
     /** True when external power is present and the CD pin inhibits charging. */
     bool charge_inhibited();
+    /** The recovery timer can stop CD from interrupt context, even when I2C stalls. */
+    void stop_charge_session();
+    bool session_stopped() const { return _session_stopped; }
+    void reset_charge_session();
     
     uint8_t read_charging_state();
-    uint8_t read_fault();
+    int read_fault();
     uint8_t read_ts_fault();
     chrg_state read_charging_control();
     uint8_t write_charging_control(float mA);
@@ -90,9 +100,18 @@ public:
     int set_int_callback(gpio_callback_handler_t handler);
 private:
     uint8_t _pending_button_wake = 0;
-    // Collect I/O errors for the verified 3.3 V regulator setup.
+    // Collect I/O errors for the regulator and charger setup transactions.
     bool _io_error = false;
+    bool _retry_setup = false;
+    struct {
+        uint8_t voltage, charge, term, input;
+    } _expected{};
+    bool _profile_exceeded = false;
     bool _pins_ready = false;
+    bool _pg_irq_ready = false;
+    bool _inhibit_requested = true;
+    std::atomic<bool> _usb_check_pending{false};
+    std::atomic<bool> _session_stopped{false};
     bool readReg(uint8_t reg, uint8_t * buffer, uint16_t len);
     void writeReg(uint8_t reg, uint8_t * buffer, uint16_t len);
 

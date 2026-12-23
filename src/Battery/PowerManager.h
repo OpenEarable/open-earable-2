@@ -1,6 +1,7 @@
 #ifndef _POWER_MANAGER_H
 #define _POWER_MANAGER_H
 
+#include <atomic>
 #include <zephyr/kernel.h>
 
 #include "BQ27220.h"
@@ -31,6 +32,7 @@ public:
 
     void reboot();
 
+    bool gauge_ready();
     void get_battery_status(battery_level_status &status);
     void get_energy_status(battery_energy_status &status);
     void get_health_status(battery_health_status &status);
@@ -40,9 +42,30 @@ public:
     static k_work_delayable power_down_work;
 private:
     void configure_charger_for_startup();
-    bool power_on = false;
-    bool charging_disabled = false;
-    uint16_t last_charging_state = 0;
+    int setup_gauge();
+    bool gauge_check_pending = false;
+    void configure_3v3(int attempts);
+    std::atomic<bool> rail_ready{false};
+    std::atomic<bool> power_on{false};
+    std::atomic<bool> resume_update{false};
+    void update_charging(const bat_status &bat, uint8_t control, int fault);
+    void check_usb_session();
+    void pause_precharge();
+    static void precharge_timeout(struct k_timer *timer);
+    static struct k_timer precharge_timer;
+    std::atomic<bool> usb_removed{false};
+    std::atomic<bool> in_startup{true};
+    bool first_voltage_pending = true;
+    int64_t confirm_zero_at = 0;
+    int64_t precharge_start = -1;
+    int64_t precharge_enabled_since = -1;
+    int64_t precharge_enabled_ms = 0;
+    bool precharging = false;
+    bool profile_pending = true;
+    bool reduced_current = false;
+    bool charging_disabled = true;
+    std::atomic<uint16_t> last_charging_state{0};
+    std::atomic<bool> poll_usb{false};
 
     enum charging_state last_charging_msg_state = DISCHARGING;
 

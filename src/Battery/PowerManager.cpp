@@ -20,6 +20,7 @@
 #endif
 
 #include <hal/nrf_ficr.h>
+#include <hal/nrf_usbreg.h>
 
 #include "../drivers/LED_Controller/KTD2026.h"
 #include "../drivers/ADAU1860.h"
@@ -47,6 +48,12 @@ K_WORK_DELAYABLE_DEFINE(PowerManager::power_down_work, PowerManager::power_down_
 //K_WORK_DEFINE(PowerManager::charge_ctrl_work, PowerManager::charge_ctrl_work_handler);
 K_WORK_DEFINE(PowerManager::fuel_gauge_work, PowerManager::fuel_gauge_work_handler);
 K_WORK_DEFINE(PowerManager::battery_controller_work, PowerManager::battery_controller_work_handler);
+struct k_timer PowerManager::precharge_timer;
+
+// GPREGRET[1] carries the bootloader's button events. An interrupted or
+// failed precharge in GPREGRET[0] must not get a new budget on a CPU reset.
+static constexpr uint8_t PRECHARGE_GUARD = 0xd6;
+static constexpr int64_t PRECHARGE_LIMIT_MS = 30 * 60 * 1000;
 
 ZBUS_CHAN_DEFINE(battery_chan, struct battery_data, NULL, NULL, ZBUS_OBSERVERS_EMPTY,
     ZBUS_MSG_INIT(0));
@@ -76,27 +83,55 @@ void PowerManager::power_good_callback(const struct device *dev, struct gpio_cal
 	ARG_UNUSED(pins);
     bool power_good = battery_controller.power_connected();
 
-    k_work_submit(&fuel_gauge_work);
-
     if (power_good) {
+        battery_controller.hold_on_usb_insert();
         power_manager.last_charging_state = 0;
-        k_work_schedule(&charge_ctrl_delayable, K_NO_WAIT);
+        k_work_reschedule(&charge_ctrl_delayable, K_NO_WAIT);
     } else {
-        k_work_cancel_delayable(&charge_ctrl_delayable);
-        if (!power_manager.power_on) k_work_reschedule(&power_manager.power_down_work, K_NO_WAIT);
+        if (nrf_usbreg_status_get(NRF_USBREGULATOR) & NRF_USBREG_STATUS_VBUSDETECT_MASK) {
+            // PG can fall before the USB regulator sees removal.
+            k_work_reschedule(&charge_ctrl_delayable, K_MSEC(25));
+        } else {
+            power_manager.usb_removed = true;
+            k_work_cancel_delayable(&charge_ctrl_delayable);
+        }
+        // The charging-only loop owns shutdown while begin() is waiting.
+        if (!power_manager.power_on && !power_manager.in_startup) {
+            k_work_reschedule(&power_manager.power_down_work, K_NO_WAIT);
+        }
     }
+    k_work_submit(&fuel_gauge_work);
 }
 
 void PowerManager::power_down_work_handler(struct k_work * work) {
 	ARG_UNUSED(work);
-	power_manager.power_down();
+    // A queued low-battery shutdown may race USB insertion.
+    if (battery_controller.power_connected() && power_manager.precharging &&
+        !battery_controller.session_stopped()) return;
+    power_manager.power_down(false, true);
 }
 
 void PowerManager::charge_ctrl_work_handler(struct k_work * work) {
-	ARG_UNUSED(work);
-	power_manager.charge_task();
-    // Schedule next execution
-    k_work_schedule(&charge_ctrl_delayable, power_manager.chrg_interval);
+    ARG_UNUSED(work);
+    if (battery_controller.power_connected()) {
+        power_manager.charge_task();
+    } else if (nrf_usbreg_status_get(NRF_USBREGULATOR) & NRF_USBREG_STATUS_VBUSDETECT_MASK) {
+        k_work_schedule(&charge_ctrl_delayable, K_MSEC(100));
+        return;
+    } else {
+        power_manager.check_usb_session();
+        if (power_manager.poll_usb && power_manager.last_charging_state.exchange(0) != 0) {
+            k_work_submit(&fuel_gauge_work);
+        }
+    }
+
+    // Unplug may race an in-flight transaction. Do not keep accessing the
+    // charger on battery power. Poll just PG if its interrupt is unavailable.
+    if (power_manager.poll_usb) {
+        k_work_schedule(&charge_ctrl_delayable, K_SECONDS(1));
+    } else if (battery_controller.power_connected()) {
+        k_work_schedule(&charge_ctrl_delayable, power_manager.chrg_interval);
+    }
 }
 
 void PowerManager::battery_controller_work_handler(struct k_work * work) {
@@ -106,15 +141,19 @@ void PowerManager::battery_controller_work_handler(struct k_work * work) {
     //uint8_t val = gpio_pin_get_dt(&power_manager.error_led);
     //gpio_pin_set_dt(&power_manager.error_led, 1 - val);
 
-    battery_controller.exit_high_impedance();
-    state = battery_controller.read_button_state();
-    battery_controller.enter_high_impedance();
+    {
+        TWIMLock battery_lock(I2C1);
+        battery_controller.exit_high_impedance();
+        state = battery_controller.read_button_state();
+        battery_controller.enter_high_impedance();
+    }
 
     if (state.wake_2) {
+        power_manager.resume_update = false;
         power_manager.power_on = !power_manager.power_on;
         //LOG_INF("Power on: %i", power_manager.power_on);
 
-        if (!power_manager.power_on) power_manager.power_down();
+        if (!power_manager.power_on && power_manager.rail_ready) power_manager.power_down(false, true);
     }
 
 }
@@ -125,25 +164,25 @@ void PowerManager::fuel_gauge_work_handler(struct k_work * work) {
     int ret;
     battery_level_status status;
 
+    battery_controller.begin_usb_check();
+    power_manager.check_usb_session();
+    if (!power_manager.gauge_ready()) {
+        power_manager.pause_precharge();
+        power_manager.profile_pending = true;
+        battery_controller.disable_charge();
+        if (battery_controller.power_connected() && battery_controller.session_stopped()) {
+            msg.charging_state = FAULT;
+            battery_lock.unlock();
+            (void)zbus_chan_pub(&battery_chan, &msg, K_FOREVER);
+        }
+        return;
+    }
+    power_manager.gauge_check_pending = false;
     msg.battery_level = fuel_gauge.state_of_charge();
 
     bat_status bat = fuel_gauge.battery_status();
 
     power_manager.get_battery_status(status);
-
-    // full discharge
-    //if (bat.FD) k_work_reschedule(&power_manager.power_down_work, K_NO_WAIT);
-    if (power_manager.power_on && bat.SYSDWN) {
-        LOG_WRN("Battery reached system down voltage.");
-        k_work_reschedule(&power_manager.power_down_work, K_NO_WAIT);
-    }
-
-    if (bat.CHGINH) {
-        power_manager.charging_disabled = true;
-        battery_controller.disable_charge();
-    } else if (power_manager.charging_disabled) {
-        battery_controller.enable_charge();
-    }
 
     float current;
     float target_current;
@@ -151,11 +190,42 @@ void PowerManager::fuel_gauge_work_handler(struct k_work * work) {
 
     battery_controller.exit_high_impedance();
 
-    uint16_t charging_state = battery_controller.read_charging_state() >> 6;
+    const uint8_t control = battery_controller.read_charging_state();
+    const bool connected = battery_controller.power_connected();
+    uint8_t charging_state = control >> 6;
+    // Share one fault read with the status display. Some flags clear on read.
+    const int fault = (charging_state == 3 || connected) ? battery_controller.read_fault() : 0;
+    if (connected) power_manager.update_charging(bat, control, fault);
+    else power_manager.pause_precharge();
+    // Use this fresh battery check. Some charger fault bits clear on read.
+    if (power_manager.resume_update && power_manager.in_startup && connected &&
+        power_manager.rail_ready && bat.valid && !bat.SYSDWN &&
+        !power_manager.charging_disabled && !power_manager.precharging &&
+        !battery_controller.charge_inhibited() && !battery_controller.session_stopped() &&
+        battery_controller.power_connected() && !power_manager.usb_removed &&
+        power_manager.resume_update.exchange(false)) {
+        LOG_INF("Battery check passed, resuming update startup");
+        power_manager.power_on = true;
+    }
+    if (power_manager.power_on && bat.valid && bat.SYSDWN) {
+        // Never interrupt an active USB recovery with our own reset. On
+        // battery, SYSDWN must still power off even if recovery was active.
+        if (power_manager.in_startup) power_manager.power_on = false;
+        else if (!connected || !power_manager.precharging || battery_controller.session_stopped()) {
+            k_work_reschedule(&power_manager.power_down_work, K_NO_WAIT);
+        }
+    }
+    if (!connected && (charging_state == 1 || charging_state == 2)) charging_state = 0;
     gauge_status gs;
 
     switch (charging_state) {
         case 0:
+            // Ready and a failed register read both look like zero. Keep the
+            // USB indication until the charger confirms a more specific state.
+            if (connected) {
+                msg.charging_state = POWER_CONNECTED;
+                break;
+            }
             LOG_INF("charging state: discharge");
             msg.charging_state = DISCHARGING;
 
@@ -210,7 +280,7 @@ void PowerManager::fuel_gauge_work_handler(struct k_work * work) {
             LOG_WRN("charging state: fault");
             msg.charging_state = FAULT;
 
-            uint8_t fault = battery_controller.read_fault();
+            if (fault < 0) break;
             // Battery fuel gauge status
             bat_status fault_status = fuel_gauge.battery_status();
             voltage = fuel_gauge.voltage();
@@ -218,13 +288,13 @@ void PowerManager::fuel_gauge_work_handler(struct k_work * work) {
 
             // cleared after read
             if (fault & (1 << 4)) {
-                LOG_WRN("Input over voltage.");
+                LOG_WRN("Battery overcurrent.");
             }
 
             // as long as fault exists
             if (fault & (1 << 5)) {
                 bool power_connected = battery_controller.power_connected();
-                if (power_connected && current > 0.5f * power_manager._battery_settings.i_term) {
+                if (power_connected && current > 0.5f * power_manager._battery_settings.i_precharge) {
                     msg.charging_state = PRECHARGING;
                 }
                 LOG_WRN("Battery under voltage: %.3f V", (double)voltage);
@@ -237,14 +307,14 @@ void PowerManager::fuel_gauge_work_handler(struct k_work * work) {
 
             // as long as fault exists
             if (fault & (1 << 7)) {
-                LOG_WRN("Battery over voltage");
+                LOG_WRN("Input overvoltage.");
             }
 
             uint8_t ts_fault = battery_controller.read_ts_fault();
 
             if ((ts_fault >> 5) & 0x7) {
                 LOG_WRN("TS_ENABLED: %i, TS FAULT: %i", ts_fault >> 7, (ts_fault >> 5) & 0x3);
-                battery_controller.setup(power_manager._battery_settings);
+                power_manager.profile_pending = true;
             }
 
             LOG_DBG("------------------ Battery Info ------------------");
@@ -261,10 +331,16 @@ void PowerManager::fuel_gauge_work_handler(struct k_work * work) {
 
     battery_controller.enter_high_impedance();
 
+    // A previous current sample can outlive an inhibit or a safety timer fault.
+    if (connected && (battery_controller.charge_inhibited() || (control & BIT(3)))) {
+        msg.charging_state = FAULT;
+    } else if (connected && power_manager.precharging && charging_state == 1) {
+        msg.charging_state = PRECHARGING;
+    }
     power_manager.last_charging_msg_state = msg.charging_state;
     
     // Adjust interval based on state
-    if (msg.charging_state == FAULT || msg.charging_state == POWER_CONNECTED) {
+    if (power_manager.precharging || msg.charging_state == FAULT || msg.charging_state == POWER_CONNECTED) {
         power_manager.chrg_interval = K_SECONDS(CONFIG_BATTERY_CHARGE_CONTROLLER_FAST_INTERVAL_SECONDS);
     } else {
         power_manager.chrg_interval = K_SECONDS(CONFIG_BATTERY_CHARGE_CONTROLLER_NORMAL_INTERVAL_SECONDS);
@@ -280,10 +356,32 @@ void PowerManager::fuel_gauge_work_handler(struct k_work * work) {
 }
 
 void PowerManager::configure_charger_for_startup() {
-    battery_controller.setup(_battery_settings);
-    // As in 2.3.2, allow the charger to supply BAT before gauge setup.
-    // The gauge may itself need BAT power when no cell is fitted.
-    battery_controller.enable_charge();
+    // Load the small current limits before any path can lower CD on USB.
+    battery_controller.disable_charge();
+    battery_controller.setup(_battery_settings, false, true);
+    profile_pending = true;
+}
+
+int PowerManager::setup_gauge() {
+    const int ret = fuel_gauge.setup(_battery_settings);
+    gauge_check_pending = ret != 0;
+    if (ret) LOG_WRN("Fuel gauge setup failed (%d), deferring configuration until next boot", ret);
+    return ret;
+}
+
+bool PowerManager::gauge_ready() {
+    if (!gauge_check_pending) return true;
+    const op_state state = fuel_gauge.operation_state();
+    return state.valid && !state.CFG_UPDATE && state.INITCOMP;
+}
+
+void PowerManager::configure_3v3(int attempts) {
+    for (int i = 0; i < attempts && !rail_ready; ++i) {
+        if (i) k_msleep(20);
+        if (battery_controller.configure_3v3_at_boot() != 0) continue;
+        const int ret = pm_device_runtime_enable(ls_3_3);
+        rail_ready = ret == 0 || ret == -EALREADY;
+    }
 }
 
 int PowerManager::begin() {
@@ -296,6 +394,11 @@ int PowerManager::begin() {
 
     int ret = battery_controller.begin();
     if (ret) return ret;
+    k_timer_init(&precharge_timer, precharge_timeout, nullptr);
+    if (NRF_POWER->GPREGRET[0] == PRECHARGE_GUARD) {
+        battery_controller.stop_charge_session();
+    }
+    check_usb_session();
     fuel_gauge.begin();
     earable_btn.begin();
 
@@ -306,16 +409,12 @@ int PowerManager::begin() {
     const uint8_t boot_events = boot_charger_take(&NRF_POWER->GPREGRET[1]);
     if (boot_events & BOOT_CHARGER_RESET) bat_state |= 1 << 4;
 
-    // Configure the rail before the LED, SD card or sensors can acquire it.
-    ret = battery_controller.configure_3v3_at_boot();
-    if (ret) {
-        LOG_ERR("Failed to configure 3.3 V rail: %d", ret);
-        return ret;
-    }
-
-    // Never retain a previous 4.3 V profile while probing an unidentified board.
-    battery_controller.disable_charge();
+    // Start with the fallback voltage while identifying the board.
     battery_controller.write_battery_voltage_control(4.2f);
+
+    // Configure the rail before the LED, SD card or sensors can acquire it.
+    configure_3v3(3);
+    if (!rail_ready) LOG_WRN("3.3 V unavailable, continuing charger startup");
 
     button_state btn = battery_controller.read_button_state();
 
@@ -336,7 +435,7 @@ int PowerManager::begin() {
     
     if (reset_reas & RESET_RESETREAS_RESETPIN_Msk) {
         oe_boot_state.timer_reset = bat_state & (1 << 4);
-        power_on |= oe_boot_state.timer_reset;
+        power_on = power_on || oe_boot_state.timer_reset;
     }
 
     /*if (reset_reas & RESET_RESETREAS_DOG1_Msk) {
@@ -371,12 +470,8 @@ int PowerManager::begin() {
             _battery_profile->name, _imu_address,
             (unsigned)(_battery_settings.u_term * 1000.0f));
 
-    const auto indicate_usb_power = [&oe_state] {
-        if (oe_state.charging_state == POWER_CONNECTED) return;
-
-        if (pm_device_runtime_enable(ls_3_3) != 0) {
-            LOG_WRN("Error setting up load switch 3.3V.");
-        }
+    const auto indicate_usb_power = [this, &oe_state] {
+        if (!rail_ready || oe_state.charging_state == POWER_CONNECTED) return;
         oe_state.charging_state = POWER_CONNECTED;
         state_indicator.init(oe_state);
     };
@@ -386,6 +481,11 @@ int PowerManager::begin() {
         indicate_usb_power();
     }
 
+    bool gauge_setup_failed = false;
+#ifdef CONFIG_BOOTLOADER_MCUBOOT
+    const bool unconfirmed_image = !boot_is_img_confirmed();
+#endif
+    bool battery_condition;
     {
         TWIMLock battery_lock(I2C1);
         configure_charger_for_startup();
@@ -393,7 +493,7 @@ int PowerManager::begin() {
 
         // check setup
         op_state state = fuel_gauge.operation_state();
-        bool setup_fuel_gauge = state.SEC != BQ27220::SEALED;
+        bool setup_fuel_gauge = !state.valid || state.CFG_UPDATE || state.SEC != BQ27220::SEALED;
         // Grepow needs its profile programmed even when migrating an already
         // sealed gauge from a VARTA build.
         if (_imu_address == 0x69) {
@@ -402,17 +502,15 @@ int PowerManager::begin() {
             setup_fuel_gauge |= std::fabs(fuel_gauge.charge_current() - _battery_settings.i_charge) > 0.5f;
         }
     #if defined(CONFIG_BOOTLOADER_MCUBOOT) && defined(CONFIG_SETUP_FUEL_GAUGE)
-        setup_fuel_gauge |= !boot_is_img_confirmed();
+        setup_fuel_gauge |= unconfirmed_image;
     #endif
         // Finish the unseal/configuration sequence before charge_ctrl_delayable can read the gauge.
         if (setup_fuel_gauge) {
-            fuel_gauge.setup(_battery_settings);
+            gauge_setup_failed = setup_gauge() != 0;
         }
+        // Defer this check to the existing gauge worker while measurements are unavailable.
+        battery_condition = gauge_ready() ? check_battery() : !battery_controller.power_connected();
     }
-
-    //k_timer_init(&charge_timer, charge_timer_handler, NULL);
-
-    bool battery_condition = check_battery();
 
     if (!battery_condition) LOG_WRN("Battery check failed.");
 
@@ -420,6 +518,11 @@ int PowerManager::begin() {
     bool charging = battery_controller.power_connected();
 
     if (!battery_condition) {
+#ifdef CONFIG_BOOTLOADER_MCUBOOT
+        // Keep only an update's requested start, never a charging-only reboot.
+        resume_update = charging && power_on && unconfirmed_image &&
+                        (reset_reas & RESET_RESETREAS_SREQ_Msk) && !cleanup_charging_boot;
+#endif
         power_on = false;
         // LOG_ERR("Bad battery condition.");
         if (!charging){
@@ -428,26 +531,39 @@ int PowerManager::begin() {
         }
     }
 
+    // Observe USB removal even while a flat battery keeps us in the
+    // charging-only loop. A sub-second unplug can otherwise go unnoticed.
+    if (battery_controller.set_power_connect_callback(power_good_callback) != 0) {
+        poll_usb = true;
+        k_work_reschedule(&charge_ctrl_delayable, K_NO_WAIT);
+    } else if (charging != battery_controller.power_connected()) {
+        power_good_callback(nullptr, nullptr, 0);
+    }
+
     if (charging) {
         power_manager.last_charging_state = 0;
         indicate_usb_power();
 
         k_work_schedule(&charge_ctrl_delayable, K_NO_WAIT);
 
-        while(!power_on && battery_controller.power_connected()) {
-            //__WFE();
+        while ((!power_on || !rail_ready) && battery_controller.power_connected()) {
             k_sleep(K_SECONDS(1));
+            if (!rail_ready && battery_controller.power_connected()) {
+                configure_3v3(1);
+                if (rail_ready) {
+                    indicate_usb_power();
+                    k_work_submit(&fuel_gauge_work);
+                }
+            }
         }
     } else {
         oe_state.charging_state = DISCHARGING;
     }
 
-    if (!power_on) return power_down();
+    check_usb_session();
+    if (!power_on || !rail_ready) return power_down();
 
-    //TODO: check power on condition
-    // either not charging and edv1 or charging and edv0 and temperature
-    
-    battery_controller.set_power_connect_callback(power_good_callback);
+    in_startup = false;
     fuel_gauge.set_int_callback(fuel_gauge_callback);
     //battery_controller.set_int_callback(battery_controller_callback);
 
@@ -455,11 +571,6 @@ int PowerManager::begin() {
     //if (voltage != 3.3) battery_controller.write_LDO_voltage_control(3.3);
 
     battery_controller.enter_high_impedance();
-
-    ret = pm_device_runtime_enable(ls_3_3);
-    if (ret != 0) {
-        LOG_WRN("Error setting up load switch 3.3V.");
-    }
 
     ret = pm_device_runtime_enable(ls_sd);
     if (ret != 0) {
@@ -491,11 +602,12 @@ int PowerManager::begin() {
         //return ret;
     }
 
-    // Preserve the 2.3.2 gauge-capacity check and reconfiguration behavior.
-    float capacity = fuel_gauge.capacity();
-    if (std::fabs(capacity - _battery_settings.capacity) > 1e-4F) {
-        fuel_gauge.setup(_battery_settings);
-        set_error_led();
+    // A capacity mismatch must not retry a failed setup in the same boot.
+    if (!gauge_setup_failed) {
+        TWIMLock battery_lock(I2C1);
+        if (std::fabs(fuel_gauge.capacity() - _battery_settings.capacity) > 1e-4F) {
+            if (setup_gauge() == 0) set_error_led();
+        }
     }
 
 #ifdef CONFIG_BOOTLOADER_MCUBOOT
@@ -529,38 +641,140 @@ void PowerManager::set_error_led(int val) {
     gpio_pin_set_dt(&error_led, val > 0 ? 1 : 0);
 }
 
-bool PowerManager::check_battery() {
+void PowerManager::precharge_timeout(struct k_timer *timer) {
+    ARG_UNUSED(timer);
+    battery_controller.stop_charge_session();
+    k_work_submit(&fuel_gauge_work);
+}
+
+void PowerManager::check_usb_session() {
     TWIMLock battery_lock(I2C1);
-    bool charging = battery_controller.power_connected();
+    // A transient PG fault with VBUS still present is not an unplug.
+    if (!usb_removed.exchange(false) &&
+        (battery_controller.power_connected() ||
+         (nrf_usbreg_status_get(NRF_USBREGULATOR) & NRF_USBREG_STATUS_VBUSDETECT_MASK))) return;
 
-    if (charging) {
-        float voltage = fuel_gauge.voltage();
+    resume_update = false;
+    k_timer_stop(&precharge_timer);
+    precharge_start = -1;
+    precharge_enabled_since = -1;
+    precharge_enabled_ms = 0;
+    precharging = false;
+    profile_pending = true;
+    if (NRF_POWER->GPREGRET[0] == PRECHARGE_GUARD) NRF_POWER->GPREGRET[0] = 0;
+    battery_controller.reset_charge_session();
+}
 
-        if (voltage < _battery_settings.u_charge_prevent) {
-            battery_controller.disable_charge();
-            return false;
-        }
+void PowerManager::pause_precharge() {
+    if (precharge_enabled_since < 0) return;
+    precharge_enabled_ms += k_uptime_get() - precharge_enabled_since;
+    precharge_enabled_since = -1;
+}
 
-        const float temp = fuel_gauge.temperature();
-        if (temp < _battery_settings.temp_min || temp > _battery_settings.temp_max) {
-            battery_controller.disable_charge();
-            return false;
+void PowerManager::update_charging(const bat_status &bat, uint8_t control, int fault) {
+    // All callers hold the battery bus. Never enable CD from a charger retry.
+    bool valid_v, valid_t;
+    const float voltage = fuel_gauge.voltage(&valid_v);
+    const float temp = fuel_gauge.temperature(&valid_t);
+    const int64_t now = k_uptime_get();
+    // The first USB worker can reread the startup zero immediately. Keep CD
+    // inhibited and require a ready gauge before accepting the next sample.
+    if (in_startup && first_voltage_pending && valid_v) {
+        if (voltage == 0.0f) {
+            if (!confirm_zero_at) confirm_zero_at = now + 1000;
+            if (now < confirm_zero_at) {
+                valid_v = false;
+                gauge_check_pending = true;
+            }
         }
-        if (temp < _battery_settings.temp_fast_min || temp > _battery_settings.temp_fast_max) {
-            battery_controller.write_charging_control(_battery_settings.i_charge / 2);
-        } else {
-            battery_controller.write_charging_control(_battery_settings.i_charge);
-        }
-        battery_controller.enable_charge();
+        first_voltage_pending = !valid_v;
     }
 
-    bat_status bs = fuel_gauge.battery_status();
-    if (bs.SYSDWN) return false;
+    // BAT_UVLO can persist 150 mV above the selected voltage. Until it clears,
+    // IPRETERM still controls precharge, so keep the low current and timer.
+    const bool hardware_precharge = fault < 0 ? precharging : (fault & BIT(5)) != 0;
+    const bool low = valid_v && (voltage < _battery_settings.u_vlo || hardware_precharge);
+    const int64_t elapsed = precharge_start < 0 ? 0 : now - precharge_start;
 
-    //gauge_status gs = fuel_gauge.gauging_state();
-    //if (gs.edv1) return false; // critical battery state
+    if ((control & BIT(3)) || (valid_v && voltage <= _battery_settings.u_charge_prevent) ||
+        ((low || precharging) && elapsed >= PRECHARGE_LIMIT_MS)) {
+        NRF_POWER->GPREGRET[0] = PRECHARGE_GUARD;
+        battery_controller.stop_charge_session();
+    }
 
-    return true;
+    // If the running app must shut down, let the charging-only boot start
+    // the first attempt. Otherwise the reboot would trip PRECHARGE_GUARD.
+    const bool shutdown_pending = !in_startup && power_on && bat.SYSDWN && !precharging;
+    charging_disabled = battery_controller.session_stopped() || !bat.valid || bat.CHGINH ||
+                        (low && shutdown_pending) ||
+                        (fault < 0 && !low) ||
+                        !valid_v || !valid_t ||
+                        battery_profile_charge_current(&_battery_settings, voltage, temp) <= 0.0f;
+    if (charging_disabled) {
+        pause_precharge();
+        profile_pending = true;
+        battery_controller.disable_charge();
+        return;
+    }
+
+    // A cell that has entered recovery gets at least 15 min at low current.
+    // Time keeps running through failed samples, temperature holds and retries.
+    // Pauses consume the 30-minute session budget but never count toward
+    // the minimum time for which we actually permitted precharge.
+    const int64_t enabled_ms = precharge_enabled_ms +
+        (precharge_enabled_since < 0 ? 0 : now - precharge_enabled_since);
+    const bool recover = low || (precharging && enabled_ms < 15 * 60 * 1000);
+    const bool reduce = !recover &&
+        (temp < _battery_settings.temp_fast_min || temp > _battery_settings.temp_fast_max);
+    if (profile_pending || battery_controller.needs_setup() ||
+        recover != precharging || reduce != reduced_current) {
+        if (recover != precharging) battery_controller.disable_charge();
+        battery_controller.setup(_battery_settings, reduce, recover);
+        if (battery_controller.needs_setup()) {
+            pause_precharge();
+            battery_controller.disable_charge();
+            charging_disabled = true;
+            return;
+        }
+        profile_pending = false;
+        reduced_current = reduce;
+    }
+
+    if (recover && !precharging) {
+        const int64_t ready = k_uptime_get();
+        if (precharge_start < 0) precharge_start = ready;
+        NRF_POWER->GPREGRET[0] = PRECHARGE_GUARD;
+        const int64_t remaining = PRECHARGE_LIMIT_MS - (ready - precharge_start);
+        if (remaining <= 0) {
+            battery_controller.stop_charge_session();
+            charging_disabled = true;
+            return;
+        }
+        k_timer_start(&precharge_timer, K_MSEC(remaining), K_NO_WAIT);
+    } else if (!recover && precharging) {
+        k_timer_stop(&precharge_timer);
+        if (battery_controller.session_stopped()) return;
+        precharge_enabled_since = -1;
+        precharge_enabled_ms = 0;
+        NRF_POWER->GPREGRET[0] = 0;
+    }
+    precharging = recover;
+    battery_controller.enable_charge();
+    if (recover && precharge_enabled_since < 0 && !battery_controller.charge_inhibited()) {
+        precharge_enabled_since = k_uptime_get();
+    }
+}
+
+bool PowerManager::check_battery() {
+    TWIMLock battery_lock(I2C1);
+    gauge_check_pending = false;
+    const bat_status bs = fuel_gauge.battery_status();
+    if (battery_controller.power_connected()) {
+        const uint8_t control = battery_controller.read_charging_state();
+        update_charging(bs, control, battery_controller.read_fault());
+        if (charging_disabled || precharging) return false;
+    }
+    return !bs.SYSDWN;
 }
 
 void PowerManager::get_battery_status(battery_level_status &status) {
@@ -574,7 +788,7 @@ void PowerManager::get_battery_status(battery_level_status &status) {
     // charging state
     if (battery_controller.power_connected())  {
         status.power_state |= (0x1 << 1); // external source wired (wireless = 3-4),
-        if (charging_state == 0x1) {
+        if (charging_state == 0x1 && !battery_controller.charge_inhibited()) {
             status.power_state |= (0x1 << 5); // charging
             status.power_state |= (0x1 << 9); // const current
         }
@@ -660,7 +874,27 @@ int PowerManager::clear_bonds_and_power_down() {
 }
 
 int PowerManager::power_down(bool fault, bool stay_off_while_charging) {
-    int ret;
+    // Arm wake sources before tearing down the running application. A
+    // missing gauge interrupt must not leave the device half shut down.
+    const bool started_on_usb = battery_controller.power_connected();
+    if (!started_on_usb) {
+        // System OFF would cancel the delayed PG recheck. Let VBUS settle
+        // before retaining a stopped attempt across the next USB insertion.
+        if (NRF_POWER->GPREGRET[0] == PRECHARGE_GUARD) {
+            for (int i = 0; i < 4 && !battery_controller.power_connected(); ++i) {
+                if (!(nrf_usbreg_status_get(NRF_USBREGULATOR) & NRF_USBREG_STATUS_VBUSDETECT_MASK)) break;
+                k_msleep(25);
+            }
+        }
+        check_usb_session();
+        int ret = battery_controller.set_wakeup_int();
+        if (ret != 0) {
+            power_on = true;
+            return ret;
+        }
+        if (fuel_gauge.set_wakeup_int() != 0) LOG_WRN("Gauge wake unavailable");
+        battery_controller.enter_high_impedance();
+    }
 
     // disconnect devices
     uint8_t data = BT_HCI_ERR_REMOTE_USER_TERM_CONN;
@@ -671,26 +905,12 @@ int PowerManager::power_down(bool fault, bool stay_off_while_charging) {
     // power disonnected
     // prepare interrupts
 
-    led_controller.begin();
-    led_controller.power_off();
+    if (rail_ready) {
+        led_controller.begin();
+        led_controller.power_off();
+    }
 
     stop_sensor_manager();
-
-    bool charging = battery_controller.power_connected();
-
-    if (!charging) {
-        ret = battery_controller.set_wakeup_int();
-        if (ret != 0) return ret;
-
-        ret = fuel_gauge.set_wakeup_int();
-        if (ret != 0) return ret;
-        
-        // check battery good
-        //if (!fault) ret = power_switch.set_wakeup_int();
-        //if (ret != 0) return ret;
-
-        battery_controller.enter_high_impedance();
-    }
 
     //TODO: prevent crashing with bt_disable (does not wake up)
     /*ret = bt_disable();
@@ -716,8 +936,11 @@ int PowerManager::power_down(bool fault, bool stay_off_while_charging) {
     // turn off error led
 	gpio_pin_set_dt(&error_led, 0);
 
-    if (charging) {
-        if (stay_off_while_charging) {
+    const bool usb_now = battery_controller.power_connected();
+    if (started_on_usb || usb_now) {
+        // A cable change during teardown requires a fresh boot to arm the
+        // right wake sources. Do not start the full app on that reset.
+        if (stay_off_while_charging || started_on_usb != usb_now) {
             NRF_POWER->GPREGRET[1] = CLEANUP_CHARGING_OFF_MARKER;
         }
         //NVIC_SystemReset();
@@ -754,19 +977,25 @@ int PowerManager::power_down(bool fault, bool stay_off_while_charging) {
 
 void PowerManager::charge_task() {
     TWIMLock battery_lock(I2C1);
-    uint16_t charging_state = battery_controller.read_charging_state() >> 6;
-
-    //LOG_INF("Charger Watchdog ...................");
-
-    if (last_charging_state == 0) {
-        LOG_INF("Setting up charge controller ........");
-        battery_controller.setup(_battery_settings);
-        battery_controller.enable_charge();
+    check_usb_session();
+    const uint8_t control = battery_controller.read_charging_state();
+    if (control & BIT(3)) {
+        NRF_POWER->GPREGRET[0] = PRECHARGE_GUARD;
+        battery_controller.stop_charge_session();
     }
-
+    // A reconnect or Ready status requests setup. The gauge worker selects
+    // the current from fresh measurements, including on the first USB tick.
+    if (last_charging_state.exchange(control >> 6) == 0) profile_pending = true;
+    // The IC can lose its registers without an observed Ready state.
+    if (!profile_pending && !battery_controller.needs_setup() && !battery_controller.profile_matches()) {
+        battery_controller.disable_charge();
+        pause_precharge();
+        profile_pending = true;
+    }
+    if (profile_pending || battery_controller.needs_setup() || precharging || gauge_check_pending) {
+        chrg_interval = K_SECONDS(CONFIG_BATTERY_CHARGE_CONTROLLER_FAST_INTERVAL_SECONDS);
+    }
     k_work_submit(&fuel_gauge_work);
-
-    last_charging_state = charging_state;
 }
 
 int cmd_setup_fuel_gauge(const struct shell *shell, size_t argc, const char **argv) {
@@ -775,7 +1004,8 @@ int cmd_setup_fuel_gauge(const struct shell *shell, size_t argc, const char **ar
 
     TWIMLock battery_lock(I2C1);
     ARG_UNUSED(shell);
-    fuel_gauge.setup(power_manager._battery_settings);
+    const int ret = power_manager.setup_gauge();
+    if (ret) return ret;
     battery_lock.unlock();
     power_manager.reboot();
 
@@ -794,6 +1024,11 @@ int cmd_battery_info(const struct shell *shell, size_t argc, const char **argv) 
                 (double)power_manager._battery_settings.u_term,
                 (double)power_manager._battery_settings.i_charge);
     shell_print(shell, "CD charging inhibit: %u", battery_controller.charge_inhibited());
+    shell_print(shell, "Recovery current: %.1f mA, precharging: %u, USB session stopped: %u",
+                (double)power_manager._battery_settings.i_precharge,
+                (unsigned)(power_manager.precharging && !battery_controller.charge_inhibited()),
+                (unsigned)battery_controller.session_stopped());
+    if (!power_manager.gauge_ready()) return -EAGAIN;
     // Battery fuel gauge status
     bat_status status = fuel_gauge.battery_status();
     shell_print(shell, "Battery Status:");

@@ -33,23 +33,22 @@ int BQ25120a::begin() {
                 return ret;
         }
 
-        // Keep the input buffer enabled so diagnostics can read the actual CD gate.
+        // Do not start a retained profile before a valid battery check.
         ret = gpio_pin_configure_dt(&cd_pin, GPIO_OUTPUT_ACTIVE | GPIO_INPUT);
-	if (ret != 0) {
-                LOG_ERR("Failed to set GPOUT as input.\n");
+        if (ret != 0) {
+                LOG_ERR("Failed to configure CD: %d", ret);
                 return ret;
         }
 
         ret = gpio_pin_interrupt_configure_dt(&pg_pin, GPIO_INT_EDGE_BOTH);
+        _pg_irq_ready = ret == 0;
         if (ret != 0) {
-                LOG_ERR("Failed to setup interrupt on PG.\n");
-                return ret;
+                LOG_WRN("PG interrupt unavailable (%d), continuing charger setup", ret);
         }
 
         ret = gpio_pin_interrupt_configure_dt(&int_pin, GPIO_INT_EDGE_TO_ACTIVE);
         if (ret != 0) {
-                LOG_ERR("Failed to setup interrupt on INT: ERROR -%i.\n", ret);
-                return ret;
+                LOG_WRN("INT interrupt unavailable (%d), continuing charger setup", ret);
         }
 
         _i2c->begin();
@@ -79,19 +78,12 @@ int BQ25120a::set_wakeup_int() {
                 return -1;
         }
 
-        ret = gpio_pin_interrupt_configure_dt(&pg_pin, GPIO_INT_LEVEL_ACTIVE);
-        if (ret != 0) {
-                LOG_ERR("Failed to setup interrupt on PG.\n");
-                return ret;
-        }
-
-        ret = gpio_pin_interrupt_configure_dt(&int_pin, GPIO_INT_LEVEL_ACTIVE);
-        if (ret != 0) {
-                LOG_ERR("Failed to setup interrupt on INT.\n");
-                return ret;
-        }
-
-        return 0;
+        const int pg = gpio_pin_interrupt_configure_dt(&pg_pin, GPIO_INT_LEVEL_ACTIVE);
+        const int button = gpio_pin_interrupt_configure_dt(&int_pin, GPIO_INT_LEVEL_ACTIVE);
+        if (pg) LOG_WRN("USB wake unavailable: %d", pg);
+        if (button) LOG_WRN("Button wake unavailable: %d", button);
+        // Require at least one way for the user to wake from System OFF.
+        return pg && button ? pg : 0;
 }
 
 bool BQ25120a::readReg(uint8_t reg, uint8_t * buffer, uint16_t len) {
@@ -174,7 +166,8 @@ int BQ25120a::configure_3v3_at_boot() {
         return 0;
 }
 
-void BQ25120a::setup(const battery_settings &_battery_settings) {
+void BQ25120a::setup(const battery_settings &_battery_settings, bool reduced_current,
+                     bool precharge) {
         TWIMLock lock(*_i2c);
         _io_error = false;
         ilim_uvlo params;
@@ -183,14 +176,40 @@ void BQ25120a::setup(const battery_settings &_battery_settings) {
 
         exit_high_impedance();
 
-        //reset();
         setup_ts_control();
-        write_battery_voltage_control(_battery_settings.u_term);
-        write_charging_control(_battery_settings.i_charge);
-        write_termination_control(_battery_settings.i_term);
-        write_uvlo_ilim(params);
+        const uint8_t voltage = write_battery_voltage_control(_battery_settings.u_term);
+        // IPRETERM also sets termination. Restore the normal value on recovery.
+        // Limit ICHG as well in case the IC leaves UVLO before the next sample.
+        const float mA = precharge ? MAX(5.0f, _battery_settings.i_precharge) :
+                         reduced_current ? _battery_settings.i_charge / 2 : _battery_settings.i_charge;
+        const uint8_t charge = write_charging_control(mA);
+        const uint8_t term = write_termination_control(precharge ? _battery_settings.i_precharge :
+                                                      _battery_settings.i_term);
+        const uint8_t input = write_uvlo_ilim(params);
+        _expected = {voltage, charge, term, input};
+        const bool matches = profile_matches();
+        _retry_setup = _io_error || !matches;
+        if (!_retry_setup) _profile_exceeded = false;
+        else LOG_WRN("Charger profile not confirmed, retrying on USB");
 
         enter_high_impedance();
+}
+
+bool BQ25120a::profile_matches() {
+        TWIMLock lock(*_i2c);
+        // Compare encoded values, including the 45 mA request rounded to 40 mA.
+        uint8_t v = 0, c = 0, t = 0, i = 0, ts = 0;
+        const bool got_v = readReg(registers::BAT_VOL_CTRL, &v, 1);
+        const bool got_c = readReg(registers::CHARGE_CTRL, &c, 1);
+        const bool got_t = readReg(registers::TERM_CTRL, &t, 1);
+        if ((got_v && (v >> 1) > (_expected.voltage >> 1)) ||
+            (got_c && (c >> 2) > (_expected.charge >> 2)) ||
+            (got_t && (t >> 2) > (_expected.term >> 2))) {
+                _profile_exceeded = true;
+        }
+        return got_v && got_c && got_t && v == _expected.voltage && c == _expected.charge &&
+               t == _expected.term && readReg(registers::ILIM_UVLO, &i, 1) &&
+               (i & 0x3f) == _expected.input && readReg(registers::TS_FAULT, &ts, 1) && !(ts & 0x80);
 }
 
 uint8_t BQ25120a::read_charging_state() {
@@ -200,11 +219,9 @@ uint8_t BQ25120a::read_charging_state() {
         return status;
 }
 
-uint8_t BQ25120a::read_fault() {
+int BQ25120a::read_fault() {
         uint8_t status = 0;
-        (void)readReg(registers::FAULT, (uint8_t *) &status, sizeof(status));
-
-        return status;
+        return readReg(registers::FAULT, &status, sizeof(status)) ? status : -EIO;
 }
 
 uint8_t BQ25120a::read_ts_fault() {
@@ -241,10 +258,9 @@ chrg_state BQ25120a::read_charging_control() {
 
 
 uint8_t BQ25120a::write_charging_control(float mA) {
+        // CD controls charge inhibition. Clear retained CE and HZ_MODE when
+        // programming the current, otherwise even CD low can leave BAT off.
         uint8_t status = 0;
-        (void)readReg(registers::CHARGE_CTRL, &status, sizeof(status));
-
-        status &= 0x3;
 
         if (mA >= 40) {
                 if (mA > 300) mA = 300;
@@ -421,10 +437,41 @@ bool BQ25120a::power_connected() {
 }
 
 void BQ25120a::enter_high_impedance() {
-        if (!power_connected()) gpio_pin_set_dt(&cd_pin, 0);
+        TWIMLock lock(*_i2c);
+        // USB may have arrived while CD was high for battery-only I2C.
+        // Restore the requested state, including any confirmed profile mismatch.
+        const unsigned int key = irq_lock();
+        gpio_pin_set_dt(&cd_pin, _session_stopped ||
+                        (power_connected() && (_usb_check_pending || _inhibit_requested || _profile_exceeded)));
+        irq_unlock(key);
+}
+
+void BQ25120a::hold_on_usb_insert() {
+        // PG interrupt: an in-flight battery-only transaction may still restore CD.
+        _usb_check_pending = true;
+        gpio_pin_set_dt(&cd_pin, 1);
+}
+
+void BQ25120a::begin_usb_check() {
+        // Only a measurement started after this edge may release the hold.
+        if (_usb_check_pending.exchange(false)) _inhibit_requested = true;
+}
+
+void BQ25120a::stop_charge_session() {
+        _session_stopped = true;
+        // CD is an on-chip nRF GPIO. Do not wait for the I2C mutex here.
+        gpio_pin_set_dt(&cd_pin, 1);
+}
+
+void BQ25120a::reset_charge_session() {
+        TWIMLock lock(*_i2c);
+        _inhibit_requested = true;
+        _session_stopped = false;
+        enter_high_impedance();
 }
 
 void BQ25120a::exit_high_impedance() {
+        TWIMLock lock(*_i2c);
         if (!power_connected()) {
                 gpio_pin_set_dt(&cd_pin, 1);
                 last_high_z = micros();
@@ -432,12 +479,15 @@ void BQ25120a::exit_high_impedance() {
 }
 
 void BQ25120a::disable_charge() {
-        if (power_connected()) gpio_pin_set_dt(&cd_pin, 1);
+        TWIMLock lock(*_i2c);
+        _inhibit_requested = true;
+        enter_high_impedance();
 }
 
 void BQ25120a::enable_charge() {
         TWIMLock lock(*_i2c);
-        if (power_connected()) gpio_pin_set_dt(&cd_pin, 0);
+        _inhibit_requested = false;
+        enter_high_impedance();
 }
 
 bool BQ25120a::charge_inhibited() {
@@ -462,6 +512,7 @@ button_state BQ25120a::read_button_state() {
 }
 
 int BQ25120a::set_power_connect_callback(gpio_callback_handler_t handler) {
+    if (!_pg_irq_ready) return -ENOTSUP;
     gpio_init_callback(&power_connect_cb_data, handler, power_connect_cb_data.pin_mask | BIT(pg_pin.pin));
     return gpio_add_callback(pg_pin.port, &power_connect_cb_data);
 }

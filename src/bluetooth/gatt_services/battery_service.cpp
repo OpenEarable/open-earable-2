@@ -89,6 +89,8 @@ static ssize_t read_battery_level(struct bt_conn *conn,
 			  uint16_t len,
 			  uint16_t offset)
 {
+	TWIMLock battery_lock(I2C1);
+	if (!power_manager.gauge_ready()) return BT_GATT_ERR(BT_ATT_ERR_UNLIKELY);
 	msg.battery_level = (uint8_t) fuel_gauge.state_of_charge();
 
 	return bt_gatt_attr_read(conn, attr, buf, len, offset, &msg.battery_level,
@@ -101,6 +103,8 @@ static ssize_t read_charging_state(struct bt_conn *conn,
 			  uint16_t len,
 			  uint16_t offset)
 {
+	TWIMLock battery_lock(I2C1);
+	if (!power_manager.gauge_ready()) return BT_GATT_ERR(BT_ATT_ERR_UNLIKELY);
 	power_manager.get_battery_status(bat_status);
 
 	return bt_gatt_attr_read(conn, attr, buf, len, offset, &bat_status,
@@ -113,6 +117,8 @@ static ssize_t read_energy_state(struct bt_conn *conn,
 			  uint16_t len,
 			  uint16_t offset)
 {
+	TWIMLock battery_lock(I2C1);
+	if (!power_manager.gauge_ready()) return BT_GATT_ERR(BT_ATT_ERR_UNLIKELY);
 	power_manager.get_energy_status(en_status);
 
 	return bt_gatt_attr_read(conn, attr, buf, len, offset, &en_status,
@@ -125,6 +131,8 @@ static ssize_t read_health_state(struct bt_conn *conn,
 			  uint16_t len,
 			  uint16_t offset)
 {
+	TWIMLock battery_lock(I2C1);
+	if (!power_manager.gauge_ready()) return BT_GATT_ERR(BT_ATT_ERR_UNLIKELY);
 	power_manager.get_health_status(health_status);
 
 	return bt_gatt_attr_read(conn, attr, buf, len, offset, &health_status,
