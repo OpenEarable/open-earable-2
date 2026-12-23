@@ -185,8 +185,11 @@ void PowerManager::fuel_gauge_work_handler(struct k_work * work) {
 
     const uint8_t control = battery_controller.read_charging_state();
     const bool connected = battery_controller.power_connected();
-    if (connected) power_manager.update_charging(bat, control);
     uint8_t charging_state = control >> 6;
+    // Share one fault read with the status display. Some flags clear on read.
+    const bool check_uvlo = connected && (power_manager.precharging || power_manager.profile_pending);
+    const int fault = (charging_state == 3 || check_uvlo) ? battery_controller.read_fault() : 0;
+    if (connected) power_manager.update_charging(bat, control, fault);
     if (!connected && (charging_state == 1 || charging_state == 2)) charging_state = 0;
     gauge_status gs;
 
@@ -252,7 +255,7 @@ void PowerManager::fuel_gauge_work_handler(struct k_work * work) {
             LOG_WRN("charging state: fault");
             msg.charging_state = FAULT;
 
-            uint8_t fault = battery_controller.read_fault();
+            if (fault < 0) break;
             // Battery fuel gauge status
             bat_status fault_status = fuel_gauge.battery_status();
             voltage = fuel_gauge.voltage();
@@ -626,13 +629,16 @@ void PowerManager::check_usb_session() {
     battery_controller.reset_charge_session();
 }
 
-void PowerManager::update_charging(const bat_status &bat, uint8_t control) {
+void PowerManager::update_charging(const bat_status &bat, uint8_t control, int fault) {
     // All callers hold the battery bus. Never enable CD from a charger retry.
     bool valid_v, valid_t;
     const float voltage = fuel_gauge.voltage(&valid_v);
     const float temp = fuel_gauge.temperature(&valid_t);
     const int64_t now = k_uptime_get();
-    const bool low = valid_v && voltage < _battery_settings.u_vlo;
+    // BAT_UVLO can persist 150 mV above the selected voltage. Until it clears,
+    // IPRETERM still controls precharge, so keep the low current and timer.
+    const bool hardware_precharge = fault < 0 ? precharging : (fault & BIT(5)) != 0;
+    const bool low = valid_v && (voltage < _battery_settings.u_vlo || hardware_precharge);
     const int64_t elapsed = precharge_start < 0 ? 0 : now - precharge_start;
 
     if ((control & BIT(3)) || (valid_v && voltage <= _battery_settings.u_charge_prevent) ||
@@ -642,6 +648,7 @@ void PowerManager::update_charging(const bat_status &bat, uint8_t control) {
     }
 
     charging_disabled = battery_controller.session_stopped() || !bat.valid || bat.CHGINH ||
+                        (fault < 0 && !low) ||
                         !valid_v || !valid_t ||
                         battery_profile_charge_current(&_battery_settings, voltage, temp) <= 0.0f;
     if (charging_disabled) {
@@ -686,7 +693,8 @@ bool PowerManager::check_battery() {
     gauge_check_pending = false;
     const bat_status bs = fuel_gauge.battery_status();
     if (battery_controller.power_connected()) {
-        update_charging(bs, battery_controller.read_charging_state());
+        const uint8_t control = battery_controller.read_charging_state();
+        update_charging(bs, control, battery_controller.read_fault());
         if (charging_disabled || precharging) return false;
     }
     return !bs.SYSDWN;

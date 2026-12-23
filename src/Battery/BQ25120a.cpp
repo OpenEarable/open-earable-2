@@ -223,11 +223,9 @@ uint8_t BQ25120a::read_charging_state() {
         return status;
 }
 
-uint8_t BQ25120a::read_fault() {
+int BQ25120a::read_fault() {
         uint8_t status = 0;
-        (void)readReg(registers::FAULT, (uint8_t *) &status, sizeof(status));
-
-        return status;
+        return readReg(registers::FAULT, &status, sizeof(status)) ? status : -EIO;
 }
 
 uint8_t BQ25120a::read_ts_fault() {

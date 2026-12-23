@@ -202,8 +202,9 @@ charger setup preserves it until both readings permit charging again.
 
 **Deep-discharge recovery in 2.3.6**
 
-USB precharge starts only with valid measurements above 2.00 V and below
-3.00 V. The application holds CD high at or below 2.00 V, during an invalid
+USB precharge starts with valid measurements above 2.00 V if the gauge reads
+below 3.00 V or the charger reports battery undervoltage (`BAT_UVLO`).
+The application holds CD high at or below 2.00 V, during an invalid
 measurement, or while the current settings are unconfirmed. It retries the
 measurements and configuration on USB. A confirmed reading at or below
 2.00 V stops that USB session. Both manufacturers prohibit charging a cell
@@ -227,8 +228,12 @@ setting reaches at most 5.25 mA. VARTA uses 6 mA within
 [its 0.01–0.07 C range](https://www.varta-ag.com/fileadmin/varta/industry/downloads/products/lithium-ion-cells/CoinPower_Handling_Precautions_and_Prohibitions.pdf#page=3).
 
 The first recovery attempt starts a 30-minute window. Normal charging resumes
-after 15 minutes or more once the cell measures at least 3.00 V and all
-other checks pass. Temperature holds, profile retries and missing readings
+after at least 15 minutes once the cell measures at least 3.00 V, the charger
+confirms `BAT_UVLO` has cleared and all other checks pass. The
+[charger's 150 mV hysteresis](https://www.ti.com/lit/ds/symlink/bq25120a.pdf#page=33)
+can keep hardware precharge active above 3.00 V. A failed fault-register
+read delays normal charging and preserves any ongoing precharge.
+Temperature holds, profile retries and missing readings
 consume time within the same window. A timer interrupt blocks CD even if
 the gauge is unavailable. The [IC safety timer](https://www.ti.com/lit/ds/symlink/bq25120a.pdf#page=25)
 remains active and can stop precharge earlier (nominally 18 minutes with

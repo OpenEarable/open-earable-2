@@ -76,7 +76,7 @@ public:
     void reset_charge_session();
     
     uint8_t read_charging_state();
-    uint8_t read_fault();
+    int read_fault();
     uint8_t read_ts_fault();
     chrg_state read_charging_control();
     uint8_t write_charging_control(float mA);

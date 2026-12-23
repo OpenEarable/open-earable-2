@@ -88,7 +88,7 @@ struct PowerManager {
     int setup_gauge();
     void configure_3v3(int);
     std::atomic<bool> rail_ready{false},power_on{true};
-    void update_charging(const bat_status &bat,uint8_t control);
+    void update_charging(const bat_status &bat,uint8_t control,int fault);
     void check_usb_session();
     static void precharge_timeout(k_timer *);
     static k_timer precharge_timer;
@@ -225,10 +225,34 @@ static void recovery_tests(uint8_t imu) {
     regs[0]=0x40;regs[1]=0;
     usb_tick();assert(power_manager.precharging && regs[4]!=(uint8_t)0x92);
     clock_us=(start+900000)*1000;
+    // At 3.10 V the gauge can be above 3 V while BAT_UVLO is still active.
+    regs[0]=0xc0;regs[1]=0x20;
+    usb_tick();
+    assert(!cd_high && power_manager.precharging && power_manager.precharge_timer.deadline==deadline);
+    assert(battery_controller.read_termination_control().mAh==settings.i_precharge);
+    assert(battery_controller.read_charging_control().mAh==(imu==0x68?6.f:5.f));
+    fail_read=1;
+    usb_tick();
+    assert(!cd_high && power_manager.precharging && power_manager.precharge_timer.deadline==deadline);
+    assert(battery_controller.read_termination_control().mAh==settings.i_precharge);
+    fail_read=-1;regs[0]=0x40;regs[1]=0;fuel_gauge.voltage_value=3.16f;
     usb_tick();
     assert(!cd_high && !power_manager.precharging && power_manager.precharge_timer.deadline==-1);
     assert(regs[4]==0x92 && battery_controller.read_charging_control().mAh==(imu==0x68?50:40));
     assert(retained.GPREGRET[0]==0);
+
+    reset();power_manager._battery_settings=settings;
+    fuel_gauge.voltage_value=3.10f;regs[0]=0xc0;regs[1]=0x20;
+    power_manager.configure_charger_for_startup();
+    assert(!power_manager.check_battery() && !cd_high && power_manager.precharging);
+    assert(battery_controller.read_termination_control().mAh==settings.i_precharge);
+
+    reset();power_manager._battery_settings=settings;
+    fuel_gauge.voltage_value=3.10f;fail_read=1;
+    power_manager.configure_charger_for_startup();
+    assert(!power_manager.check_battery() && cd_high && !battery_controller.session_stopped());
+    fail_read=-1;usb_tick();
+    assert(!cd_high && !power_manager.precharging && regs[4]==0x92);
 
     for (int fault : {0,1,2}) {
         reset();power_manager._battery_settings=settings;
