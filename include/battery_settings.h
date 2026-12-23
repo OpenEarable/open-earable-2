@@ -8,6 +8,8 @@ struct battery_settings {
     float u_term;
     float u_vlo;
     float u_charge_prevent;
+    /** BQ25120A IPRETERM during recovery only, in mA. */
+    float i_precharge;
     float i_term;
     float i_charge;
     /** Charger USB input limit, not a battery discharge current limiter. */

@@ -21,9 +21,8 @@ struct battery_profile {
  */
 const struct battery_profile *battery_profile_for_imu(uint8_t address);
 
-/** Requested charge current, or zero if voltage/temperature prohibits charging.
- * This does not decide whether the MCU can
- * boot: a low battery may still charge while the MCU stays in charging mode.
+/** Current requested by the present measurements. The USB session timeout,
+ * gauge inhibit and charger faults take precedence in PowerManager.
  */
 float battery_profile_charge_current(const struct battery_settings *settings,
                                     float voltage, float temperature);

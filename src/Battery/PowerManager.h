@@ -47,9 +47,17 @@ private:
     void configure_3v3(int attempts);
     std::atomic<bool> rail_ready{false};
     std::atomic<bool> power_on{false};
-    void update_charge_temperature(const bat_status &bat);
+    void update_charging(const bat_status &bat, uint8_t control);
+    void check_usb_session();
+    static void precharge_timeout(struct k_timer *timer);
+    static struct k_timer precharge_timer;
+    std::atomic<bool> usb_removed{false};
+    std::atomic<bool> in_startup{true};
+    int64_t precharge_start = -1;
+    bool precharging = false;
+    bool profile_pending = true;
     bool reduced_current = false;
-    bool charging_disabled = false;
+    bool charging_disabled = true;
     std::atomic<uint16_t> last_charging_state{0};
     std::atomic<bool> poll_usb{false};
 

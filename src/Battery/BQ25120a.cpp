@@ -33,8 +33,8 @@ int BQ25120a::begin() {
                 return ret;
         }
 
-        // Start with CD low as in 2.2.8. Battery-only I2C raises it on demand.
-        ret = gpio_pin_configure_dt(&cd_pin, GPIO_OUTPUT_INACTIVE | GPIO_INPUT);
+        // Do not start a retained profile before a valid battery check.
+        ret = gpio_pin_configure_dt(&cd_pin, GPIO_OUTPUT_ACTIVE | GPIO_INPUT);
         if (ret != 0) {
                 LOG_ERR("Failed to configure CD: %d", ret);
                 return ret;
@@ -173,7 +173,8 @@ int BQ25120a::configure_3v3_at_boot() {
         return 0;
 }
 
-void BQ25120a::setup(const battery_settings &_battery_settings, bool reduced_current) {
+void BQ25120a::setup(const battery_settings &_battery_settings, bool reduced_current,
+                     bool precharge) {
         TWIMLock lock(*_i2c);
         _io_error = false;
         ilim_uvlo params;
@@ -184,9 +185,13 @@ void BQ25120a::setup(const battery_settings &_battery_settings, bool reduced_cur
 
         setup_ts_control();
         const uint8_t voltage = write_battery_voltage_control(_battery_settings.u_term);
-        const float mA = reduced_current ? _battery_settings.i_charge / 2 : _battery_settings.i_charge;
+        // IPRETERM also sets termination. Restore the normal value on recovery.
+        // Limit ICHG as well in case the IC leaves UVLO before the next sample.
+        const float mA = precharge ? MAX(5.0f, _battery_settings.i_precharge) :
+                         reduced_current ? _battery_settings.i_charge / 2 : _battery_settings.i_charge;
         const uint8_t charge = write_charging_control(mA);
-        const uint8_t term = write_termination_control(_battery_settings.i_term);
+        const uint8_t term = write_termination_control(precharge ? _battery_settings.i_precharge :
+                                                      _battery_settings.i_term);
         const uint8_t input = write_uvlo_ilim(params);
 
         // Compare encoded values, including the 45 mA request rounded to 40 mA.
@@ -441,7 +446,23 @@ void BQ25120a::enter_high_impedance() {
         TWIMLock lock(*_i2c);
         // USB may have arrived while CD was high for battery-only I2C.
         // Restore the requested state, including any confirmed profile mismatch.
-        gpio_pin_set_dt(&cd_pin, power_connected() && (_inhibit_requested || _profile_exceeded));
+        const unsigned int key = irq_lock();
+        gpio_pin_set_dt(&cd_pin, _session_stopped ||
+                        (power_connected() && (_inhibit_requested || _profile_exceeded)));
+        irq_unlock(key);
+}
+
+void BQ25120a::stop_charge_session() {
+        _session_stopped = true;
+        // CD is an on-chip nRF GPIO. Do not wait for the I2C mutex here.
+        gpio_pin_set_dt(&cd_pin, 1);
+}
+
+void BQ25120a::reset_charge_session() {
+        TWIMLock lock(*_i2c);
+        _inhibit_requested = true;
+        _session_stopped = false;
+        enter_high_impedance();
 }
 
 void BQ25120a::exit_high_impedance() {

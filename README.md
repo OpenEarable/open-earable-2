@@ -200,17 +200,46 @@ Grepow also halves the current above 40 °C. The BQ25120A rounds a 45 mA
 request down to 40 mA. Once a temperature or gauge charge inhibit is active,
 charger setup preserves it until both readings permit charging again.
 
-**Hardware review required before unattended deep-discharge recovery.**
-The 2.5 V startup check can briefly inhibit charging. The first charger
-update can still re-enable it below 2.5 V. This is inherited behavior.
-[VARTA's CoinPower precautions](https://www.varta-ag.com/fileadmin/varta/industry/downloads/products/lithium-ion-cells/Handling-Precautions-and-Prohibitions_LiIon.pdf#page=4)
-prohibit recharging a cell that has dropped below 2.0 V. Overdischarged cells
-require timed precharge at 0.01–0.07 C and cutoff if the voltage fails to
-reach about 3 V within 15–30 minutes. The shared 10 mA precharge/termination
-setting exceeds 0.07 C for the [CP1454 A4X](https://www.elektronik.ropla.eu/pdf/stock/vmb/cp1454_a4.pdf#page=1).
-The supplied Grepow pack specification does not define recovery below 3.0 V.
-Verify cell protection, current and timeout behavior with a battery simulator
-and confirm the procedure with each cell supplier before relying on recovery.
+**Deep-discharge recovery in 2.3.6**
+
+USB precharge starts only with valid measurements above 2.00 V and below
+3.00 V. The application holds CD high at or below 2.00 V, during an invalid
+measurement, or while the current settings are unconfirmed. It retries the
+measurements and configuration on USB. A confirmed reading at or below
+2.00 V stops that USB session. Both manufacturers prohibit charging a cell
+that has previously fallen below 2.00 V. The firmware cannot detect the
+cell's minimum voltage while unpowered. The pack must provide that protection.
+
+| Profile | IPRETERM during recovery | ICHG during recovery | Normal IPRETERM |
+| --- | --- | --- | --- |
+| VARTA CP1454 A4X | 6 mA | 6 mA | 10 mA |
+| Grepow GRP1454M1 and unknown board | 4.5 mA | 5 mA | 10 mA |
+
+The BQ25120A uses the same register for precharge and termination.
+Both current settings are limited during recovery so that leaving hardware
+UVLO cannot immediately start fast charging. The limits account for the
+[charger tolerances](https://www.ti.com/lit/ds/symlink/bq25120a.pdf#page=9),
+[VARTA's 0.01–0.07 C range](https://www.varta-ag.com/fileadmin/varta/industry/downloads/products/lithium-ion-cells/CoinPower_Handling_Precautions_and_Prohibitions.pdf#page=3)
+and the Grepow GRP1454M1 bare-cell specification (2025-11-13, sections
+10.3.3 and 10.3.5, 0.02–0.05 C). The fallback uses the lower limits.
+
+The first recovery attempt starts a 30-minute window. Normal charging resumes
+after 15 minutes or more once the cell measures at least 3.00 V and all
+other checks pass. Temperature holds, profile retries and missing readings
+consume time within the same window. A timer interrupt blocks CD even if
+the gauge is unavailable. The [IC safety timer](https://www.ti.com/lit/ds/symlink/bq25120a.pdf#page=25)
+remains active and can stop precharge earlier (nominally 18 minutes with
+the default three-hour fast-charge timer). A timeout produces a solid red
+fault indication when the LED is available. USB removal clears the session
+and insertion starts a fresh check. A CPU reset during recovery conservatively
+stops that attempt while the retention register survives.
+
+**Verify on a bench before deployment.** Use a battery simulator to check
+current, voltage measurement, CD timing and both timeout paths. The
+[BQ27220 regulator input](https://www.ti.com/lit/ds/symlink/bq27220.pdf#page=6)
+is specified from 2.45 V. Operation below that voltage requires hardware
+validation. Confirm pack protection and the retry procedure with the cell
+suppliers. Investigate failed recovery before reconnecting a pack.
 
 The Grepow limits come from the manufacturer's GRP1454M1 1C pack design
 guideline dated 2026-07-16. Its 111 mA discharge limit is separate from the
@@ -225,11 +254,11 @@ Use `battery info` on the serial shell to inspect the detected profile, charger
 voltage readback and gauge target. The selected profile remains fixed until
 reboot, so a later sensor initialization cannot raise the fallback voltage.
 
-Starting with 2.3.6, the application and MCUboot initialize CD low so USB
-charging can start before board identification. On battery power they raise
-CD for charger I2C access. The application requests 4.20 V before probing the
-IMU, then applies the selected profile. Until then the charger can use its
-previous settings. A FOTA update leaves the installed MCUboot unchanged.
+With USB present, 2.3.6 MCUboot and the application hold CD high until
+the application checks the battery and programs the selected current.
+The application requests 4.20 V before probing the IMU. The bootloader
+releases CD after I2C on battery power. FOTA retains the installed MCUboot.
+Flash the bootloader over a wired connection to change its startup behavior.
 
 The application tries to configure the 3.3 V rail up to three
 times, 20 ms apart. If this fails, USB charging can proceed with the LED off.
@@ -238,21 +267,17 @@ and SD card wait for successful rail configuration.
 
 If the power-good interrupt is unavailable, the running application polls USB
 once per second. A failed charger INT interrupt can still cause missed button
-events. USB can supply the battery-side
-gauge even when no cell is fitted. Each gauge configuration mode change
-has a 5-second timeout. After a setup failure, startup continues and charging
-can remain enabled. The existing battery worker runs the deferred voltage and
-temperature checks once the gauge reports normal operation. Automatic setup
-can run again on the next boot. The full-charge-capacity mismatch check can
-still reset learned capacity after a successful setup.
+events. Each gauge configuration mode change has a five-second timeout.
+After a setup failure, the battery worker waits for normal gauge operation
+and checks voltage, temperature and charge inhibition before enabling CD.
+Automatic setup can run again on the next boot. The full-charge-capacity
+mismatch check can still reset learned capacity after a successful setup.
 
-Charger setup clears retained CE and HZ_MODE disable bits and reads back the
-programmed profile. A failed transfer or mismatched register schedules a retry
-on USB. A confirmed excess charge voltage, current or precharge setting holds
-CD high until the profile is confirmed. An unreadable register alone does
-not inhibit charging. A retained setting can therefore remain active during
-early startup or a bus outage. A failed gauge voltage read is retried without
-treating it as a 0 V measurement.
+Charger setup clears retained CE and HZ_MODE bits and reads back the
+programmed profile. A failed transfer or mismatched register inhibits
+charging until the next successful setup. The charge task requests a new
+check whenever needed. Only the battery worker or the initial battery
+check can enable charging after validating the measurements.
 
 Manual gauge setup
 serializes the complete configuration against battery workers and diagnostic

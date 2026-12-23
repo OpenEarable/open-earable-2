@@ -32,12 +32,13 @@ static const struct gpio_dt_spec charger_pg_pin = {
 #define CHARGER_LDO_MASK 0x7c
 #define CHARGER_LDO_3V3 (25U << 2)
 
-/* CD low permits USB charging. Only battery-powered I2C needs CD high. */
+/* Hold CD high on USB until the application measures the cell and verifies
+ * the current limits. On battery, wake the I2C interface only for access. */
 static int wake_charger_for_i2c(void)
 {
     int pg = gpio_pin_get_dt(&charger_pg_pin);
     if (pg < 0) return pg;
-    if (pg) return 0;
+    if (pg) return gpio_pin_set_dt(&charger_cd_pin, 1);
 
     int ret = gpio_pin_set_dt(&charger_cd_pin, 1);
     if (!ret) k_busy_wait(1000);
@@ -79,7 +80,7 @@ static void charger_watchdog_handler(struct k_work *work)
     } else {
         k_work_schedule(&charger_watchdog_work, K_SECONDS(10));
     }
-    gpio_pin_set_dt(&charger_cd_pin, 0);
+    gpio_pin_set_dt(&charger_cd_pin, gpio_pin_get_dt(&charger_pg_pin) != 0);
 }
 
 static void blink_timer_handler(struct k_timer *timer) {
@@ -161,7 +162,7 @@ int init_load_switch()
         return ret;
     }
 
-    ret = gpio_pin_configure_dt(&charger_cd_pin, GPIO_OUTPUT_INACTIVE);
+    ret = gpio_pin_configure_dt(&charger_cd_pin, GPIO_OUTPUT_ACTIVE);
     if (ret != 0) return ret;
     return gpio_pin_configure_dt(&charger_pg_pin, GPIO_INPUT);
 }
@@ -208,7 +209,7 @@ static int init_3v3_regulator(void)
 
     int ret = wake_charger_for_i2c();
     if (!ret) ret = configure_3v3_regulator();
-    int cd_ret = gpio_pin_set_dt(&charger_cd_pin, 0);
+    int cd_ret = gpio_pin_set_dt(&charger_cd_pin, gpio_pin_get_dt(&charger_pg_pin) != 0);
     return ret ? ret : cd_ret;
 }
 

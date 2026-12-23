@@ -19,12 +19,16 @@ def function(path, signature):
 
 with tempfile.TemporaryDirectory(prefix='oe-battery-control-') as temp:
     temp=Path(temp)
+    power=(ROOT/'src/Battery/PowerManager.cpp').read_text()
     (temp/'production_functions.inc').write_text('\n'.join([
+        power[power.index('static constexpr uint8_t PRECHARGE_GUARD'):power.index('ZBUS_CHAN_DEFINE')],
         function('src/Battery/PowerManager.cpp','void PowerManager::configure_3v3('),
         function('src/Battery/PowerManager.cpp','void PowerManager::configure_charger_for_startup()'),
         function('src/Battery/PowerManager.cpp','int PowerManager::setup_gauge()'),
         function('src/Battery/PowerManager.cpp','bool PowerManager::gauge_ready()'),
-        function('src/Battery/PowerManager.cpp','void PowerManager::update_charge_temperature('),
+        function('src/Battery/PowerManager.cpp','void PowerManager::precharge_timeout('),
+        function('src/Battery/PowerManager.cpp','void PowerManager::check_usb_session('),
+        function('src/Battery/PowerManager.cpp','void PowerManager::update_charging('),
         function('src/Battery/PowerManager.cpp','bool PowerManager::check_battery()'),
         function('src/Battery/PowerManager.cpp','void PowerManager::power_good_callback('),
         function('src/Battery/PowerManager.cpp','void PowerManager::charge_ctrl_work_handler('),

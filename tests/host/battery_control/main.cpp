@@ -49,6 +49,15 @@ static bool configuration_entered=false,release_configuration=false,block_config
 static int reboots=0;
 struct k_work {};
 struct k_work_delayable {};
+struct k_timer {int64_t deadline=-1;};
+static int64_t k_uptime_get(){return clock_us.load()/1000;}
+static void k_timer_start(k_timer *t,int64_t delay,int){t->deadline=k_uptime_get()+delay;}
+static void k_timer_stop(k_timer *t){t->deadline=-1;}
+#define K_MSEC(x) (x)
+static struct {uint32_t GPREGRET[2];} retained,*NRF_POWER=&retained;
+static bool vbus_present=false;
+enum {NRF_USBREGULATOR,NRF_USBREG_STATUS_VBUSDETECT_MASK=1};
+static int nrf_usbreg_status_get(int){return vbus_present;}
 #define K_SECONDS(x) (x)
 #define K_NO_WAIT 0
 #define CONFIG_BATTERY_CHARGE_CONTROLLER_FAST_INTERVAL_SECONDS 1
@@ -79,7 +88,14 @@ struct PowerManager {
     int setup_gauge();
     void configure_3v3(int);
     std::atomic<bool> rail_ready{false},power_on{true};
-    void update_charge_temperature(const bat_status &bat);
+    void update_charging(const bat_status &bat,uint8_t control);
+    void check_usb_session();
+    static void precharge_timeout(k_timer *);
+    static k_timer precharge_timer;
+    std::atomic<bool> usb_removed{false};
+    std::atomic<bool> in_startup{true};
+    int64_t precharge_start=-1;
+    bool precharging=false,profile_pending=true;
     bool reduced_current = false;
     bool charging_disabled=false;
     battery_settings _battery_settings=battery_profile_for_imu(0x69)->settings;
@@ -102,6 +118,7 @@ struct PowerManager {
     }
 } power_manager;
 k_work PowerManager::fuel_gauge_work;
+k_timer PowerManager::precharge_timer;
 k_work_delayable PowerManager::charge_ctrl_delayable,PowerManager::power_down_work;
 struct Gauge {
     uint8_t level=70;
@@ -110,7 +127,8 @@ struct Gauge {
     bat_status status;
     gauge_status gauge;
     float state_of_charge(){return level;}
-    float current(){return 100.0f;}
+    float current_ma=100.0f;
+    float current(){return current_ma;}
     float charge_current(){return 100.0f;}
     gauge_status gauging_state(){return gauge;}
     float voltage(bool *valid=nullptr) {
@@ -148,8 +166,11 @@ static void reset() {
     fail_read=fail_write=drop_write=-1;std::memset(regs,0,sizeof(regs));
     regs[5]=0x8c; // Simulate a retained 4.30 V charger configuration.
     usb_power=true;cd_high=true;lsctrl_high=true;
-    assert(battery_controller.begin()==0 && !cd_high);
-    power_manager.power_on=true;power_manager.charging_disabled=false;
+    assert(battery_controller.begin()==0 && cd_high);
+    power_manager.power_on=true;power_manager.charging_disabled=true;
+    retained={};vbus_present=false;power_manager.usb_removed=false;
+    power_manager.precharge_start=-1;power_manager.precharging=false;
+    power_manager.profile_pending=true;power_manager.precharge_timer={};
     power_manager.gauge_check_pending=false;power_manager.reduced_current=false;
     fuel_gauge.voltage_valid=fuel_gauge.temperature_valid=true;
     power_manager.rail_ready=false;ldo_reads=0;
@@ -157,6 +178,7 @@ static void reset() {
     power_manager.poll_usb=false;scheduled_delay=-1;
     power_manager._battery_settings=battery_profile_for_imu(0x69)->settings;
     fuel_gauge.level=70;fuel_gauge.voltage_value=3.8f;fuel_gauge.temperature_value=25.0f;
+    fuel_gauge.current_ma=100.f;
     fuel_gauge.status={};fuel_gauge.gauge={};
     msg={};published_msg={};published=shutdown_requests=charge_cancellations=0;
     battery_update_pending=false;
@@ -164,15 +186,105 @@ static void reset() {
 static void configured() {
     battery_controller.setup(power_manager._battery_settings);
 }
+static void usb_tick() {
+    power_manager.charge_task();
+    PowerManager::fuel_gauge_work_handler(nullptr);
+}
+static void recovery_tests(uint8_t imu) {
+    const auto &settings=battery_profile_for_imu(imu)->settings;
+    for (float v : {0.f,1.99f,2.f}) {
+        reset();power_manager._battery_settings=settings;
+        fuel_gauge.voltage_value=v;
+        power_manager.configure_charger_for_startup();
+        assert(!power_manager.check_battery());
+        for (int i=0;i<3;i++) {
+            usb_tick();
+            assert(cd_high && published_msg.charging_state==FAULT);
+        }
+    }
+
+    reset();power_manager._battery_settings=settings;
+    power_manager.configure_charger_for_startup();
+    fuel_gauge.voltage_value=2.4f;
+    fuel_gauge.current_ma=imu==0x68?6.f:4.f;
+    fuel_gauge.voltage_valid=false;
+    regs[0]=0xc0;regs[1]=0x20;
+    usb_tick();assert(cd_high);
+    fuel_gauge.voltage_valid=true;
+    usb_tick();assert(!cd_high && published_msg.charging_state==PRECHARGING);
+    const int64_t start=power_manager.precharge_start;
+    const int64_t deadline=power_manager.precharge_timer.deadline;
+    assert(deadline-start>=1800000 && deadline-start<1800010);
+    assert(regs[4]==(imu==0x68?0x82:0x22));
+    clock_us=(start+600000)*1000;
+    fuel_gauge.status.CHGINH=true;
+    usb_tick();assert(cd_high);
+    fuel_gauge.status.CHGINH=false;regs[0]=0;
+    usb_tick();usb_tick();assert(!cd_high && power_manager.precharge_timer.deadline==deadline);
+    fuel_gauge.temperature_value=12.f;fuel_gauge.voltage_value=3.10f;
+    regs[0]=0x40;regs[1]=0;
+    usb_tick();assert(power_manager.precharging && regs[4]!=(uint8_t)0x92);
+    clock_us=(start+900000)*1000;
+    usb_tick();
+    assert(!cd_high && !power_manager.precharging && power_manager.precharge_timer.deadline==-1);
+    assert(regs[4]==0x92 && battery_controller.read_charging_control().mAh==(imu==0x68?50:40));
+    assert(retained.GPREGRET[0]==0);
+
+    for (int fault : {0,1,2}) {
+        reset();power_manager._battery_settings=settings;
+        fuel_gauge.voltage_value=2.7f;
+        regs[0]=0xc0;regs[1]=0x20;
+        usb_tick();assert(power_manager.precharging && !cd_high);
+        const auto began=power_manager.precharge_start;
+        clock_us=(began+1079000)*1000;
+        usb_tick();assert(!cd_high);
+        if(fault==0) {
+            regs[0]=0xc8; // IC safety timer wins before the software limit.
+            clock_us=(began+1080000)*1000;
+        } else {
+            clock_us=(began+1799000)*1000;
+            usb_tick();assert(!cd_high);
+            clock_us=(began+1800000)*1000;
+            if(fault==1) {
+                // Deadline must be enforced without the bus or a ready gauge.
+                power_manager.gauge_check_pending=true;
+                fuel_gauge.state.valid=false;
+                PowerManager::precharge_timeout(nullptr);
+                assert(cd_high);
+            }
+        }
+        usb_tick();
+        assert(cd_high && published_msg.charging_state==FAULT && retained.GPREGRET[0]==PRECHARGE_GUARD);
+        fuel_gauge.state={};regs[0]=0;regs[1]=0;
+        usb_tick();usb_tick();assert(cd_high);
+        // A PG glitch with VBUS present must not clear the timeout.
+        usb_power=false;vbus_present=true;
+        PowerManager::power_good_callback(nullptr,nullptr,0);
+        PowerManager::fuel_gauge_work_handler(nullptr);
+        assert(cd_high);
+        usb_power=true;PowerManager::power_good_callback(nullptr,nullptr,0);
+        usb_tick();assert(cd_high);
+        // Confirmed disconnect followed by reconnect allows exactly one new window.
+        usb_power=false;vbus_present=false;
+        PowerManager::power_good_callback(nullptr,nullptr,0);
+        usb_power=true;PowerManager::power_good_callback(nullptr,nullptr,0);
+        usb_tick();
+        assert(!cd_high && power_manager.precharging && power_manager.precharge_start>began);
+        assert(battery_controller.read_termination_control().mAh==settings.i_precharge);
+    }
+}
 int main() {
+    for (uint8_t imu : {0x68,0x69,0x00}) recovery_tests(imu);
+    std::puts("PASS: voltage gates, recovery, both timers, persistent fault until USB removal and retry");
     for (unsigned pin : {pg_gpios,int_gpios}) {
         fail_irq_pin=pin;
         reset();
         assert((battery_controller.set_power_connect_callback(PowerManager::power_good_callback)!=0)==(pin==pg_gpios));
         battery_controller.exit_high_impedance();
-        assert(!cd_high && battery_controller.configure_3v3_at_boot()==0);
+        assert(cd_high && battery_controller.configure_3v3_at_boot()==0);
         power_manager.configure_charger_for_startup();
-        assert(!cd_high && regs[5]==0x78);
+        assert(cd_high && regs[5]==0x78);
+        assert(power_manager.check_battery() && !cd_high);
     }
     fail_irq_pin=0;
     reset();usb_power=false;
@@ -186,6 +298,7 @@ int main() {
     assert(!battery_update_pending && regs[3]==3);
     usb_power=true;regs[0]=0xc0;
     PowerManager::charge_ctrl_work_handler(nullptr);
+    PowerManager::fuel_gauge_work_handler(nullptr);
     assert(!cd_high && regs[3]==0x94 && battery_update_pending);
     std::puts("PASS: missing PG interrupt falls back to USB polling and restores setup on insertion");
     reset();usb_power=false;
@@ -196,26 +309,25 @@ int main() {
     battery_controller.exit_high_impedance();
     usb_power=true; // USB arrives before the battery-only I2C access ends.
     battery_controller.enter_high_impedance();
-    assert(!cd_high);
+    assert(cd_high);
+    assert(power_manager.check_battery() && !cd_high);
     battery_controller.disable_charge();
     battery_controller.exit_high_impedance();
     battery_controller.enter_high_impedance();
     assert(cd_high); // A USB status read must preserve an actual charge inhibit.
-    std::puts("PASS: CD starts low despite IRQ failures and wakes I2C on battery power");
-    // On USB, the selected voltage is programmed and BAT is enabled before
-    // gauge configuration, even when the gauge is not yet responsive.
+    std::puts("PASS: CD waits for cell validation and wakes I2C on battery power");
     for (uint8_t address : {uint8_t(0x68), uint8_t(0x69), uint8_t(0)}) {
         reset();power_manager._battery_settings=battery_profile_for_imu(address)->settings;
         regs[3]=0x03; // Retained CE and HZ_MODE both block charging.
         power_manager.configure_charger_for_startup();
-        assert(!cd_high);
+        assert(cd_high && power_manager.check_battery() && !cd_high);
         assert((regs[3]&3)==0);
         assert(battery_controller.read_charging_control().mAh==power_manager._battery_settings.i_charge);
         assert(std::fabs(battery_controller.read_battery_voltage_control()-power_manager._battery_settings.u_term)<0.005f);
     }
     reset();usb_power=false;power_manager.configure_charger_for_startup();
     assert(!cd_high); // setup returns the battery-only interface to high-Z.
-    std::puts("PASS: startup programs each profile and enables USB charging before gauge setup");
+    std::puts("PASS: startup verifies each profile before enabling USB charging");
     // A non-ready charger state must not suppress retries after a partial setup.
     for (int reg : {2,3,4,5,9}) {
         for(int mode=0;mode<3;mode++) {
@@ -224,11 +336,11 @@ int main() {
             if(mode==0)fail_write=reg;
             if(mode==1)drop_write=reg;
             if(mode==2)fail_read=reg;
-            power_manager.charge_task();
+            usb_tick();
             assert(battery_controller.needs_setup() && battery_update_pending);
-            assert(cd_high==(reg==5 && mode!=2)); // Only confirmed excess voltage here.
+            assert(cd_high);
             fail_write=drop_write=fail_read=-1;
-            power_manager.charge_task();
+            usb_tick();
             assert(!battery_controller.needs_setup() && !cd_high);
             assert(regs[2]==0 && regs[3]==0x94 && regs[4]==0x92 && regs[5]==0x78 && regs[9]==0x1a);
         }
@@ -237,20 +349,20 @@ int main() {
     power_manager.configure_charger_for_startup();
     assert(cd_high && battery_controller.needs_setup());
     fail_read=3;drop_write=-1;
-    power_manager.charge_task();
+    usb_tick();
     assert(cd_high && battery_controller.needs_setup());
-    fail_read=-1;power_manager.charge_task();
+    fail_read=-1;usb_tick();
     assert(!cd_high && !battery_controller.needs_setup());
     std::puts("PASS: failed, dropped and unreadable profile writes retry and clear retained settings on USB");
     reset();configured();regs[0]=0xc0;regs[1]=0x20;
     power_manager.gauge_check_pending=true;
     fuel_gauge.voltage_valid=false;fuel_gauge.voltage_value=0;
     PowerManager::fuel_gauge_work_handler(nullptr);
-    assert(!cd_high && power_manager.gauge_check_pending);
+    assert(cd_high && !power_manager.precharging);
     fuel_gauge.voltage_valid=true;fuel_gauge.voltage_value=2.8f;
     PowerManager::fuel_gauge_work_handler(nullptr);
     assert(!cd_high && !power_manager.gauge_check_pending);
-    std::puts("PASS: failed first voltage read on gauge recovery retries without inhibiting USB precharge");
+    std::puts("PASS: no charge before a valid reading, then precharge on gauge recovery");
     for(uint8_t address : {0x68,0x69,0x00}) {
         reset();power_manager._battery_settings=battery_profile_for_imu(address)->settings;
         configured();assert(power_manager.check_battery() && !cd_high);
@@ -270,9 +382,11 @@ int main() {
     for (uint8_t address : {uint8_t(0x68), uint8_t(0x69), uint8_t(0)}) {
         reset();power_manager._battery_settings=battery_profile_for_imu(address)->settings;
         fuel_gauge.voltage_value=2.4f;
-        configured();assert(!power_manager.check_battery() && cd_high);
-        power_manager.last_charging_state=0;power_manager.charge_task();
-        assert(!cd_high);
+        configured();assert(!power_manager.check_battery() && !cd_high);
+        power_manager.last_charging_state=0;usb_tick();
+        assert(!cd_high && power_manager.precharging);
+        assert(battery_controller.read_termination_control().mAh==(address==0x68?6.f:4.5f));
+        assert(battery_controller.read_charging_control().mAh==(address==0x68?6.f:5.f));
         assert(std::fabs(battery_controller.read_battery_voltage_control()-power_manager._battery_settings.u_term)<0.005f);
     }
     reset();configured();fuel_gauge.temperature_value=46.0f;
@@ -290,9 +404,9 @@ int main() {
     std::puts("PASS: charger setup preserves temperature inhibition and reduced current until recovery");
     reset();configured();fuel_gauge.voltage_value=2.4f;
     power_manager.last_charging_state=0;drop_write=5;regs[5]=0x8c;
-    power_manager.charge_task();assert(cd_high);
-    drop_write=-1;power_manager.charge_task();assert(!cd_high && regs[5]==0x78);
-    std::puts("PASS: legacy low-voltage recovery retained with the selected battery profile");
+    usb_tick();assert(cd_high);
+    drop_write=-1;usb_tick();assert(!cd_high && regs[5]==0x78);
+    std::puts("PASS: recovery keeps the appropriate precharge and voltage limits across setup retries");
     for (uint8_t initial : {uint8_t(0x7c),uint8_t(0xfd),uint8_t(0x64)}) {
         reset();regs[7]=initial;
         assert(battery_controller.configure_3v3_at_boot()==0);
@@ -331,6 +445,7 @@ int main() {
     power_manager.configure_3v3(3);
     assert(!power_manager.rail_ready && ldo_reads==3 && clock_us-start>=40000);
     power_manager.configure_charger_for_startup();
+    assert(power_manager.check_battery());
     assert(!cd_high && !lsctrl_high);
     power_manager.configure_3v3(1);
     assert(ldo_reads==4 && !cd_high && !power_manager.rail_ready);
