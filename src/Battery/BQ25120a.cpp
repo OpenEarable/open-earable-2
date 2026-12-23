@@ -446,8 +446,19 @@ void BQ25120a::enter_high_impedance() {
         // Restore the requested state, including any confirmed profile mismatch.
         const unsigned int key = irq_lock();
         gpio_pin_set_dt(&cd_pin, _session_stopped ||
-                        (power_connected() && (_inhibit_requested || _profile_exceeded)));
+                        (power_connected() && (_usb_check_pending || _inhibit_requested || _profile_exceeded)));
         irq_unlock(key);
+}
+
+void BQ25120a::hold_on_usb_insert() {
+        // PG interrupt: an in-flight battery-only transaction may still restore CD.
+        _usb_check_pending = true;
+        gpio_pin_set_dt(&cd_pin, 1);
+}
+
+void BQ25120a::begin_usb_check() {
+        // Only a measurement started after this edge may release the hold.
+        if (_usb_check_pending.exchange(false)) _inhibit_requested = true;
 }
 
 void BQ25120a::stop_charge_session() {

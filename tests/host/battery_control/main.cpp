@@ -66,7 +66,7 @@ static bool battery_update_pending=false;
 static int shutdown_requests=0,charge_cancellations=0,scheduled_delay=-1;
 static int k_work_submit(k_work *) {battery_update_pending=true;return 0;}
 static int k_work_schedule(k_work_delayable *,int delay) {scheduled_delay=delay;return 0;}
-static int k_work_reschedule(k_work_delayable *,int) {shutdown_requests++;return 0;}
+static int k_work_reschedule(k_work_delayable *,int);
 static int k_work_cancel_delayable(k_work_delayable *) {charge_cancellations++;return 0;}
 enum charging_state {DISCHARGING,BATTERY_LOW,BATTERY_CRITICAL,POWER_CONNECTED,
                      CHARGING,PRECHARGING,TRICKLE_CHARGING,FULLY_CHARGED,FAULT};
@@ -120,6 +120,11 @@ struct PowerManager {
 k_work PowerManager::fuel_gauge_work;
 k_timer PowerManager::precharge_timer;
 k_work_delayable PowerManager::charge_ctrl_delayable,PowerManager::power_down_work;
+static int k_work_reschedule(k_work_delayable *work,int delay) {
+    if (work==&PowerManager::power_down_work) ++shutdown_requests;
+    else scheduled_delay=delay;
+    return 0;
+}
 struct Gauge {
     uint8_t level=70;
     float voltage_value=3.8f, temperature_value=25.0f;
@@ -175,7 +180,7 @@ static void reset() {
     fuel_gauge.voltage_valid=fuel_gauge.temperature_valid=true;
     power_manager.rail_ready=false;ldo_reads=0;
     power_manager.last_charging_state=1;
-    power_manager.poll_usb=false;scheduled_delay=-1;
+    power_manager.poll_usb=false;power_manager.in_startup=true;scheduled_delay=-1;
     power_manager._battery_settings=battery_profile_for_imu(0x69)->settings;
     fuel_gauge.level=70;fuel_gauge.voltage_value=3.8f;fuel_gauge.temperature_value=25.0f;
     fuel_gauge.current_ma=100.f;
@@ -300,6 +305,36 @@ static void recovery_tests(uint8_t imu) {
 int main() {
     for (uint8_t imu : {0x68,0x69,0x00}) recovery_tests(imu);
     std::puts("PASS: voltage gates, recovery, both timers, persistent fault until USB removal and retry");
+    for (uint8_t imu : {0x68,0x69,0x00}) {
+        reset();power_manager.in_startup=false;vbus_present=true;
+        power_manager._battery_settings=battery_profile_for_imu(imu)->settings;
+        fuel_gauge.voltage_value=2.7f;usb_tick();
+        PowerManager::precharge_timeout(nullptr);
+        usb_power=false;
+        PowerManager::power_good_callback(nullptr,nullptr,0);
+        PowerManager::fuel_gauge_work_handler(nullptr);
+        assert(scheduled_delay==25 && battery_controller.session_stopped());
+        PowerManager::charge_ctrl_work_handler(nullptr);
+        assert(scheduled_delay==100 && battery_controller.session_stopped());
+        vbus_present=false;scheduled_delay=-1;
+        PowerManager::charge_ctrl_work_handler(nullptr);
+        assert(!battery_controller.session_stopped() && !cd_high && scheduled_delay==-1);
+        usb_power=vbus_present=true;PowerManager::power_good_callback(nullptr,nullptr,0);
+        assert(cd_high);
+        usb_tick();assert(power_manager.precharging && !cd_high && !shutdown_requests);
+    }
+    std::puts("PASS: delayed VBUS removal clears a timeout, polling stops on battery");
+    reset();usb_tick();usb_power=false;
+    PowerManager::power_good_callback(nullptr,nullptr,0);
+    PowerManager::fuel_gauge_work_handler(nullptr);
+    assert(!cd_high);
+    usb_power=true;PowerManager::power_good_callback(nullptr,nullptr,0);
+    assert(cd_high);
+    battery_controller.enable_charge(); // Finish a stale worker from before the edge.
+    assert(cd_high);
+    fuel_gauge.temperature_value=46.f;usb_tick();assert(cd_high);
+    fuel_gauge.temperature_value=25.f;usb_tick();assert(!cd_high);
+    std::puts("PASS: PG holds CD immediately until the new battery check");
     for (unsigned pin : {pg_gpios,int_gpios}) {
         fail_irq_pin=pin;
         reset();

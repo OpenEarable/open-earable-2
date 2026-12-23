@@ -83,21 +83,24 @@ void PowerManager::power_good_callback(const struct device *dev, struct gpio_cal
 	ARG_UNUSED(pins);
     bool power_good = battery_controller.power_connected();
 
-    if (!power_good && !(nrf_usbreg_status_get(NRF_USBREGULATOR) & NRF_USBREG_STATUS_VBUSDETECT_MASK)) {
-        power_manager.usb_removed = true;
-    }
-    k_work_submit(&fuel_gauge_work);
-
     if (power_good) {
+        battery_controller.hold_on_usb_insert();
         power_manager.last_charging_state = 0;
         k_work_reschedule(&charge_ctrl_delayable, K_NO_WAIT);
     } else {
-        k_work_cancel_delayable(&charge_ctrl_delayable);
+        if (nrf_usbreg_status_get(NRF_USBREGULATOR) & NRF_USBREG_STATUS_VBUSDETECT_MASK) {
+            // PG can fall before the USB regulator sees removal.
+            k_work_reschedule(&charge_ctrl_delayable, K_MSEC(25));
+        } else {
+            power_manager.usb_removed = true;
+            k_work_cancel_delayable(&charge_ctrl_delayable);
+        }
         // The charging-only loop owns shutdown while begin() is waiting.
         if (!power_manager.power_on && !power_manager.in_startup) {
             k_work_reschedule(&power_manager.power_down_work, K_NO_WAIT);
         }
     }
+    k_work_submit(&fuel_gauge_work);
 }
 
 void PowerManager::power_down_work_handler(struct k_work * work) {
@@ -107,15 +110,21 @@ void PowerManager::power_down_work_handler(struct k_work * work) {
 
 void PowerManager::charge_ctrl_work_handler(struct k_work * work) {
     ARG_UNUSED(work);
-    if (battery_controller.power_connected()) power_manager.charge_task();
+    if (battery_controller.power_connected()) {
+        power_manager.charge_task();
+    } else if (nrf_usbreg_status_get(NRF_USBREGULATOR) & NRF_USBREG_STATUS_VBUSDETECT_MASK) {
+        k_work_schedule(&charge_ctrl_delayable, K_MSEC(100));
+        return;
+    } else {
+        power_manager.check_usb_session();
+        if (power_manager.poll_usb && power_manager.last_charging_state.exchange(0) != 0) {
+            k_work_submit(&fuel_gauge_work);
+        }
+    }
 
     // Unplug may race an in-flight transaction. Do not keep accessing the
     // charger on battery power. Poll just PG if its interrupt is unavailable.
     if (power_manager.poll_usb) {
-        if (!battery_controller.power_connected()) {
-            power_manager.check_usb_session();
-            if (power_manager.last_charging_state.exchange(0) != 0) k_work_submit(&fuel_gauge_work);
-        }
         k_work_schedule(&charge_ctrl_delayable, K_SECONDS(1));
     } else if (battery_controller.power_connected()) {
         k_work_schedule(&charge_ctrl_delayable, power_manager.chrg_interval);
@@ -151,6 +160,7 @@ void PowerManager::fuel_gauge_work_handler(struct k_work * work) {
     int ret;
     battery_level_status status;
 
+    battery_controller.begin_usb_check();
     power_manager.check_usb_session();
     if (!power_manager.gauge_ready()) {
         power_manager.profile_pending = true;

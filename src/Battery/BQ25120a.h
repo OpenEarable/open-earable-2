@@ -68,6 +68,8 @@ public:
     void exit_high_impedance();
     void disable_charge();
     void enable_charge();
+    void hold_on_usb_insert();
+    void begin_usb_check();
     /** True when external power is present and the CD pin inhibits charging. */
     bool charge_inhibited();
     /** The recovery timer can stop CD from interrupt context, even when I2C stalls. */
@@ -104,6 +106,7 @@ private:
     bool _pins_ready = false;
     bool _pg_irq_ready = false;
     bool _inhibit_requested = true;
+    std::atomic<bool> _usb_check_pending{false};
     std::atomic<bool> _session_stopped{false};
     bool readReg(uint8_t reg, uint8_t * buffer, uint16_t len);
     void writeReg(uint8_t reg, uint8_t * buffer, uint16_t len);
