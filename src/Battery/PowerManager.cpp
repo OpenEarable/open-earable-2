@@ -163,6 +163,7 @@ void PowerManager::fuel_gauge_work_handler(struct k_work * work) {
     battery_controller.begin_usb_check();
     power_manager.check_usb_session();
     if (!power_manager.gauge_ready()) {
+        power_manager.pause_precharge();
         power_manager.profile_pending = true;
         battery_controller.disable_charge();
         if (battery_controller.power_connected() && battery_controller.session_stopped()) {
@@ -200,6 +201,7 @@ void PowerManager::fuel_gauge_work_handler(struct k_work * work) {
     const bool check_uvlo = connected && (power_manager.precharging || power_manager.profile_pending);
     const int fault = (charging_state == 3 || check_uvlo) ? battery_controller.read_fault() : 0;
     if (connected) power_manager.update_charging(bat, control, fault);
+    else power_manager.pause_precharge();
     if (!connected && (charging_state == 1 || charging_state == 2)) charging_state = 0;
     gauge_status gs;
 
@@ -633,10 +635,18 @@ void PowerManager::check_usb_session() {
 
     k_timer_stop(&precharge_timer);
     precharge_start = -1;
+    precharge_enabled_since = -1;
+    precharge_enabled_ms = 0;
     precharging = false;
     profile_pending = true;
     if (NRF_POWER->GPREGRET[0] == PRECHARGE_GUARD) NRF_POWER->GPREGRET[0] = 0;
     battery_controller.reset_charge_session();
+}
+
+void PowerManager::pause_precharge() {
+    if (precharge_enabled_since < 0) return;
+    precharge_enabled_ms += k_uptime_get() - precharge_enabled_since;
+    precharge_enabled_since = -1;
 }
 
 void PowerManager::update_charging(const bat_status &bat, uint8_t control, int fault) {
@@ -662,6 +672,7 @@ void PowerManager::update_charging(const bat_status &bat, uint8_t control, int f
                         !valid_v || !valid_t ||
                         battery_profile_charge_current(&_battery_settings, voltage, temp) <= 0.0f;
     if (charging_disabled) {
+        pause_precharge();
         profile_pending = true;
         battery_controller.disable_charge();
         return;
@@ -669,7 +680,11 @@ void PowerManager::update_charging(const bat_status &bat, uint8_t control, int f
 
     // A cell that has entered recovery gets at least 15 min at low current.
     // Time keeps running through failed samples, temperature holds and retries.
-    const bool recover = low || (precharging && elapsed < 15 * 60 * 1000);
+    // Pauses consume the 30-minute session budget but never count toward
+    // the minimum time for which we actually permitted precharge.
+    const int64_t enabled_ms = precharge_enabled_ms +
+        (precharge_enabled_since < 0 ? 0 : now - precharge_enabled_since);
+    const bool recover = low || (precharging && enabled_ms < 15 * 60 * 1000);
     const bool reduce = !recover &&
         (temp < _battery_settings.temp_fast_min || temp > _battery_settings.temp_fast_max);
     if (profile_pending || battery_controller.needs_setup() ||
@@ -677,6 +692,7 @@ void PowerManager::update_charging(const bat_status &bat, uint8_t control, int f
         if (recover != precharging) battery_controller.disable_charge();
         battery_controller.setup(_battery_settings, reduce, recover);
         if (battery_controller.needs_setup()) {
+            pause_precharge();
             battery_controller.disable_charge();
             charging_disabled = true;
             return;
@@ -686,16 +702,28 @@ void PowerManager::update_charging(const bat_status &bat, uint8_t control, int f
     }
 
     if (recover && !precharging) {
-        if (precharge_start < 0) precharge_start = now;
+        const int64_t ready = k_uptime_get();
+        if (precharge_start < 0) precharge_start = ready;
         NRF_POWER->GPREGRET[0] = PRECHARGE_GUARD;
-        k_timer_start(&precharge_timer, K_MSEC(PRECHARGE_LIMIT_MS - elapsed), K_NO_WAIT);
+        const int64_t remaining = PRECHARGE_LIMIT_MS - (ready - precharge_start);
+        if (remaining <= 0) {
+            battery_controller.stop_charge_session();
+            charging_disabled = true;
+            return;
+        }
+        k_timer_start(&precharge_timer, K_MSEC(remaining), K_NO_WAIT);
     } else if (!recover && precharging) {
         k_timer_stop(&precharge_timer);
         if (battery_controller.session_stopped()) return;
+        precharge_enabled_since = -1;
+        precharge_enabled_ms = 0;
         NRF_POWER->GPREGRET[0] = 0;
     }
     precharging = recover;
     battery_controller.enable_charge();
+    if (recover && precharge_enabled_since < 0 && !battery_controller.charge_inhibited()) {
+        precharge_enabled_since = k_uptime_get();
+    }
 }
 
 bool PowerManager::check_battery() {

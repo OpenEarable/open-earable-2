@@ -228,18 +228,21 @@ setting reaches at most 5.25 mA. VARTA uses 6 mA within
 [its 0.01–0.07 C range](https://www.varta-ag.com/fileadmin/varta/industry/downloads/products/lithium-ion-cells/CoinPower_Handling_Precautions_and_Prohibitions.pdf#page=3).
 
 The first recovery attempt starts a 30-minute window. Normal charging resumes
-after at least 15 minutes once the cell measures at least 3.00 V, the charger
+after at least 15 minutes of enabled precharge once the cell measures at least 3.00 V, the charger
 confirms `BAT_UVLO` has cleared and all other checks pass. The
 [charger's 150 mV hysteresis](https://www.ti.com/lit/ds/symlink/bq25120a.pdf#page=33)
 can keep hardware precharge active above 3.00 V. A failed fault-register
 read delays normal charging and preserves any ongoing precharge.
-Temperature holds, profile retries and missing readings
-consume time within the same window. A timer interrupt blocks CD even if
+Temperature holds, failed profile checks and missing readings pause the
+15-minute minimum while the 30-minute window keeps running. The minimum
+tracks software permission to charge, not measured current. A timer interrupt blocks CD even if
 the gauge is unavailable. The [IC safety timer](https://www.ti.com/lit/ds/symlink/bq25120a.pdf#page=25)
 remains active and can stop precharge earlier (nominally 18 minutes with
 the default three-hour fast-charge timer). A timeout produces a solid red
-fault indication when the LED is available. USB removal clears the session
-and insertion starts a fresh check. A CPU reset during recovery conservatively
+fault indication when the LED is available. When PG falls first, the application
+rechecks VBUS until removal is confirmed or PG returns. A confirmed removal
+clears the session. The PG interrupt holds CD high on insertion until a fresh
+battery check. A CPU reset during recovery conservatively
 stops that attempt while the retention register survives.
 
 **Verify on a bench before deployment.** Use a battery simulator to check

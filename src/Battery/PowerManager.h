@@ -49,11 +49,14 @@ private:
     std::atomic<bool> power_on{false};
     void update_charging(const bat_status &bat, uint8_t control, int fault);
     void check_usb_session();
+    void pause_precharge();
     static void precharge_timeout(struct k_timer *timer);
     static struct k_timer precharge_timer;
     std::atomic<bool> usb_removed{false};
     std::atomic<bool> in_startup{true};
     int64_t precharge_start = -1;
+    int64_t precharge_enabled_since = -1;
+    int64_t precharge_enabled_ms = 0;
     bool precharging = false;
     bool profile_pending = true;
     bool reduced_current = false;

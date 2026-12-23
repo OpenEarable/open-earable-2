@@ -90,11 +90,13 @@ struct PowerManager {
     std::atomic<bool> rail_ready{false},power_on{true};
     void update_charging(const bat_status &bat,uint8_t control,int fault);
     void check_usb_session();
+    void pause_precharge();
     static void precharge_timeout(k_timer *);
     static k_timer precharge_timer;
     std::atomic<bool> usb_removed{false};
     std::atomic<bool> in_startup{true};
     int64_t precharge_start=-1;
+    int64_t precharge_enabled_since=-1,precharge_enabled_ms=0;
     bool precharging=false,profile_pending=true;
     bool reduced_current = false;
     bool charging_disabled=false;
@@ -175,6 +177,7 @@ static void reset() {
     power_manager.power_on=true;power_manager.charging_disabled=true;
     retained={};vbus_present=false;power_manager.usb_removed=false;
     power_manager.precharge_start=-1;power_manager.precharging=false;
+    power_manager.precharge_enabled_since=-1;power_manager.precharge_enabled_ms=0;
     power_manager.profile_pending=true;power_manager.precharge_timer={};
     power_manager.gauge_check_pending=false;power_manager.reduced_current=false;
     fuel_gauge.voltage_valid=fuel_gauge.temperature_valid=true;
@@ -229,7 +232,8 @@ static void recovery_tests(uint8_t imu) {
     fuel_gauge.temperature_value=12.f;fuel_gauge.voltage_value=3.10f;
     regs[0]=0x40;regs[1]=0;
     usb_tick();assert(power_manager.precharging && regs[4]!=(uint8_t)0x92);
-    clock_us=(start+900000)*1000;
+    // Include the short CHGINH pause and the register setup above.
+    clock_us=(start+901000)*1000;
     // At 3.10 V the gauge can be above 3 V while BAT_UVLO is still active.
     regs[0]=0xc0;regs[1]=0x20;
     usb_tick();
@@ -245,6 +249,37 @@ static void recovery_tests(uint8_t imu) {
     assert(!cd_high && !power_manager.precharging && power_manager.precharge_timer.deadline==-1);
     assert(regs[4]==0x92 && battery_controller.read_charging_control().mAh==(imu==0x68?50:40));
     assert(retained.GPREGRET[0]==0);
+
+    for (int pause : {0,1,2,3}) {
+        reset();power_manager._battery_settings=settings;
+        regs[0]=0x40;fuel_gauge.voltage_value=2.7f;usb_tick();
+        const auto began=power_manager.precharge_start;
+        const auto end=power_manager.precharge_timer.deadline;
+        clock_us=(began+1000)*1000;
+        if (pause==0) fuel_gauge.status.CHGINH=true;
+        if (pause==1) fuel_gauge.temperature_valid=false;
+        if (pause==2) {power_manager.gauge_check_pending=true;fuel_gauge.state.valid=false;}
+        if (pause==3) {power_manager.profile_pending=true;fail_write=3;}
+        usb_tick();assert(cd_high);
+        clock_us=(began+901000)*1000;
+        fuel_gauge.status.CHGINH=false;fuel_gauge.temperature_valid=true;
+        fuel_gauge.state={};fail_write=-1;
+        fuel_gauge.voltage_value=3.16f;usb_tick();
+        assert(power_manager.precharging && !cd_high && power_manager.precharge_timer.deadline==end);
+        clock_us=end*1000;usb_tick();
+        assert(cd_high && battery_controller.session_stopped());
+    }
+    reset();power_manager._battery_settings=settings;
+    regs[0]=0x40;fuel_gauge.voltage_value=2.7f;usb_tick();
+    const auto began=power_manager.precharge_start;
+    clock_us=(began+300000)*1000;fuel_gauge.temperature_value=46.f;usb_tick();
+    clock_us=(began+600000)*1000;fuel_gauge.temperature_value=25.f;
+    fuel_gauge.voltage_value=3.16f;usb_tick();
+    clock_us=(began+1199000)*1000;usb_tick();assert(power_manager.precharging);
+    clock_us=(began+1201000)*1000;usb_tick();assert(!power_manager.precharging && !cd_high);
+    fuel_gauge.voltage_value=2.7f;usb_tick();
+    assert(power_manager.precharging && power_manager.precharge_timer.deadline==began+1800000);
+    fuel_gauge.voltage_value=3.16f;usb_tick();assert(power_manager.precharging);
 
     reset();power_manager._battery_settings=settings;
     fuel_gauge.voltage_value=3.10f;regs[0]=0xc0;regs[1]=0x20;

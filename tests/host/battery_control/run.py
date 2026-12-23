@@ -28,6 +28,7 @@ with tempfile.TemporaryDirectory(prefix='oe-battery-control-') as temp:
         function('src/Battery/PowerManager.cpp','bool PowerManager::gauge_ready()'),
         function('src/Battery/PowerManager.cpp','void PowerManager::precharge_timeout('),
         function('src/Battery/PowerManager.cpp','void PowerManager::check_usb_session('),
+        function('src/Battery/PowerManager.cpp','void PowerManager::pause_precharge('),
         function('src/Battery/PowerManager.cpp','void PowerManager::update_charging('),
         function('src/Battery/PowerManager.cpp','bool PowerManager::check_battery()'),
         function('src/Battery/PowerManager.cpp','void PowerManager::power_good_callback('),
