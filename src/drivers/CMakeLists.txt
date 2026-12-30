@@ -12,7 +12,11 @@ target_sources_ifdef(CONFIG_NRF_AUDIO_ADAU1860_DRIVER
 )
 
 add_subdirectory(LED_Controller)
+if(CONFIG_NRF_AUDIO_ADAU1860_DRIVER)
+	add_subdirectory(Lark_SDK/src)
+endif()
 
 zephyr_library_include_directories(
     LED_Controller
+    Lark_SDK/inc
 )
