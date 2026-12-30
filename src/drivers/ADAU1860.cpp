@@ -15,36 +15,100 @@ LOG_MODULE_REGISTER(ADAU1860, 3);
 
 ADAU1860 dac(&I2C2);
 
-static struct k_work_delayable ascr_lock_work;
+/* Upper limit for the power-up and clock flags of the codec. */
+#define CODEC_READY_TIMEOUT_MS 1000
 
-void ADAU1860::check_ascr_lock(struct k_work *work)
-{
-	ARG_UNUSED(work);
-    uint8_t status2;
-    dac.readReg(registers::STATUS2, &status2, sizeof(status2));
+#define STATUS2_FM_CLK_READY      BIT(1)
+#define STATUS2_ASRCI_LOCK        BIT(2)
+#define STATUS2_SPT0_LOCK         BIT(4)
+#define STATUS2_POWER_UP_COMPLETE BIT(7)
 
-    if ((status2 & (1 << 7)) && (status2 & 4)) {
-        LOG_INF("ASCR locked, proceeding...");
-        
-        // Unmute DAC
-        uint8_t dac_ctrl2 = 0x0;
-        dac.writeReg(registers::DAC_CTRL2, &dac_ctrl2, sizeof(dac_ctrl2));
-    } else {
-        LOG_WRN("Waiting for ASCR to lock... STATUS2: 0x%x", status2);
-        k_work_reschedule(&ascr_lock_work, K_USEC(10));
-    }
-}
+/*
+ * The Lark SDK builds its control port frames in static buffers, so only one
+ * thread may be inside it at a time (k_mutex is recursive).
+ */
+static K_MUTEX_DEFINE(codec_lock);
+
+struct codec_lock_guard {
+        codec_lock_guard() { k_mutex_lock(&codec_lock, K_FOREVER); }
+        ~codec_lock_guard() { k_mutex_unlock(&codec_lock); }
+};
 
 ADAU1860::ADAU1860(TWIM * i2c) : _i2c(i2c) {
 
 }
 
+/* Control port of the Lark SDK. wr_buf holds the address, followed by the data. */
+int32_t adau_read(void* user_data, uint8_t *rd_buf, uint32_t rd_len, uint8_t *wr_buf, uint32_t wr_len) {
+        ARG_UNUSED(user_data);
+        int ret;
+        struct i2c_msg msg[2];
+
+	msg[0].buf = wr_buf;
+	msg[0].len = wr_len;
+	msg[0].flags = I2C_MSG_WRITE;
+
+	msg[1].buf = rd_buf;
+	msg[1].len = rd_len;
+	msg[1].flags = I2C_MSG_RESTART | I2C_MSG_READ | I2C_MSG_STOP;
+
+        dac._i2c->aquire();
+
+        ret = i2c_transfer(dac._i2c->master, msg, 2, dac.address);
+        if (ret) {
+                LOG_WRN("I2C read failed: %d", ret);
+        }
+
+        dac._i2c->release();
+
+        return ret;
+}
+
+int32_t adau_write(void* user_data, uint8_t *wr_buf, uint32_t len) {
+        ARG_UNUSED(user_data);
+        int ret;
+        struct i2c_msg msg;
+
+	msg.buf = wr_buf;
+	msg.len = len;
+	msg.flags = I2C_MSG_WRITE | I2C_MSG_STOP;
+
+        dac._i2c->aquire();
+
+	ret = i2c_transfer(dac._i2c->master, &msg, 1, dac.address);
+        if (ret) {
+                LOG_WRN("I2C write failed: %d", ret);
+        }
+
+        dac._i2c->release();
+
+        return ret;
+}
+
+/* Waits until all bits of mask are set in STATUS2. */
+static int wait_status2(adi_lark_device_t *device, uint32_t mask) {
+        const int64_t deadline = k_uptime_get() + CODEC_READY_TIMEOUT_MS;
+
+        while (true) {
+                uint32_t status = 0;
+                int32_t err = adi_lark_hal_reg_read(device, REG_STATUS2_ADDR, &status);
+                LARK_ERROR_RETURN(err);
+
+                if ((status & mask) == mask) return 0;
+
+                if (k_uptime_get() >= deadline) {
+                        LOG_ERR("Codec not ready (STATUS2: 0x%02x)", status);
+                        return -ETIMEDOUT;
+                }
+                k_usleep(10);
+        }
+}
+
 int ADAU1860::begin() {
+        codec_lock_guard guard;
         int ret;
 
         if (_active) return 0;
-
-        _active = true;
 
         ret = pm_device_runtime_get(ls_1_8);
         if (ret != 0) {
@@ -52,317 +116,321 @@ int ADAU1860::begin() {
                 return ret;
         }
 
-        _i2c->begin();
+        _active = true;
 
-        //k_msleep(1);
+        _i2c->begin();
 
         // pull-up PD pin
         ret = gpio_pin_configure_dt(&dac_enable_pin, GPIO_OUTPUT_ACTIVE);
-	if (ret != 0) {
+        if (ret != 0) {
                 LOG_ERR("Failed to set DAC enable as output.\n");
+        } else {
+                ret = init_codec();
+        }
+
+        if (ret != 0) {
+                LOG_ERR("Failed to start the codec: %d", ret);
+                end();
                 return ret;
         }
-
-        //k_msleep(1);
-
-        //last_i2c = micros();
-
-        /*uint8_t status = 0x1;
-        writeReg(registers::RESETS, &status, sizeof(status));*/
-
-        k_msleep(35); // CM rise time (see datasheet)
-
-        //uint8_t power_mode = 0x01 | 0x04; // Hibernate 1, Master enable
-        //writeReg(registers::CHIP_PWR, &power_mode, sizeof(power_mode));
-
-        // Non self-boot
-        uint8_t startup_dlycnt_byp = 1;
-        writeReg(registers::PMU_CTRL2, &startup_dlycnt_byp, sizeof(startup_dlycnt_byp));
-
-        // Power saving
-        uint8_t cm_startup_over = 1 << 4;
-        writeReg(registers::CHIP_PWR, &cm_startup_over, sizeof(cm_startup_over));
-
-        //uint8_t sai_clk_pwr = 0x01; // I2S_IN enable
-        //writeReg(registers::SAI_CLK_PWR, &sai_clk_pwr, sizeof(sai_clk_pwr));
-
-        // bypass PLL
-        uint8_t clk_ctrl13 = (1 << 7) | (1 << 4) | 0x01; // (0x01 = 49.152 MHz)
-        writeReg(registers::CLK_CTRL13, &clk_ctrl13, sizeof(clk_ctrl13));
-
-        uint8_t status2;
-        readReg(registers::STATUS2, &status2, sizeof(status2));
-        LOG_DBG("STATUS2: 0x%x", status2);
-
-        if (!(status2 & (1 << 7))) LOG_WRN("No power up");
-
-        while (!(status2 & (1 << 7))) {
-                readReg(registers::STATUS2, &status2, sizeof(status2));
-                LOG_DBG("STATUS2: 0x%x", status2);
-
-                // power up complete and PLL lock
-                if (!(status2 & (1 << 7))) LOG_WRN("No power up");
-
-                k_usleep(10);
-        }
-
-        //uint8_t clk_ctrl13 = (0 << 7) | (1 << 4) | 0x01; // (0x01 = 49.152 MHz)
-        //writeReg(registers::CLK_CTRL13, &clk_ctrl13, sizeof(clk_ctrl13));
-
-        //uint8_t clk_ctrl1 = (0x3 << 6) | (1 << 3); //MCLK/XTAL
-        //writeReg(registers::CLK_CTRL1, &clk_ctrl1, sizeof(clk_ctrl1));
-
-        uint8_t clk_ctrl12 = 0x01; // frequency multiplier enabled
-        writeReg(registers::CLK_CTRL12, &clk_ctrl12, sizeof(clk_ctrl12));
-
-        clk_ctrl13 &= ~(1 << 7);
-        writeReg(registers::CLK_CTRL13, &clk_ctrl13, sizeof(clk_ctrl13));
-
-        // uint8_t pll_ctrl = 0x2; // XTAL_EN = 1, PLL_EN = 0
-        // writeReg(registers::PLL_PGA_PWR, &pll_ctrl, sizeof(pll_ctrl));
-
-        // uint8_t asrc_pwr = 0x1; // ASRCI0_EN 
-        // writeReg(registers::ASRC_PWR, &asrc_pwr, sizeof(asrc_pwr));
-
-        //k_msleep(1);
-
-        // verify power up complete
-        //uint8_t status2;
-        readReg(registers::STATUS2, &status2, sizeof(status2));
-        LOG_DBG("STATUS2: 0x%x", status2);
-
-        if (!(status2 & (1 << 7))) LOG_WRN("No power up");
-        if (!(status2 & (1 << 1))) LOG_WRN("FM not ready");
-
-        while (!(status2 & (1 << 7)) || !(status2 & (1 << 1))) {
-                readReg(registers::STATUS2, &status2, sizeof(status2));
-                LOG_DBG("STATUS2: 0x%x", status2);
-
-                // power up complete and PLL lock
-                if (!(status2 & (1 << 7))) LOG_WRN("No power up");
-                if (!(status2 & (1 << 1))) LOG_WRN("FM not ready");
-
-                k_usleep(10);
-        }
-
-        // Power saving
-        uint8_t power_mode = 0x40 | 0x01 | 0x04; // CM_Startup_over | Hibernate 1, Master enable
-        writeReg(registers::CHIP_PWR, &power_mode, sizeof(power_mode));
-
-        // SPT0_CTRL1 - reset val (32 BCLKs?)
-        uint8_t spt0_ctrl1 = 0x10; // 1 << 4 (16 BCLKs)
-        writeReg(registers::SPT0_CTRL1, &spt0_ctrl1, sizeof(spt0_ctrl1));
-        // SPT0_CTRL2 - reset val
-
-        // ASRCI_CTRL
-        //uint8_t asrci_route01 = 0x0; // ASRCI0_EN 
-        //writeReg(registers::ASRCI_ROUTE01, &asrci_route01, sizeof(asrci_route01));
-
-        if (IS_ENABLED(CONFIG_STREAM_BIDIRECTIONAL) && (CONFIG_AUDIO_DEV == HEADSET)) {
-                // I2S_IN enable | I2S_OUT enable | MIC enable
-                uint8_t sai_clk_pwr = 0x01 | (1 << 1) | (1 << 4);
-                writeReg(registers::SAI_CLK_PWR, &sai_clk_pwr, sizeof(sai_clk_pwr));
-
-                uint8_t asrc_pwr = 0x31; // ASRCO1_EN | ASRCO0_EN | ASRCI0_EN 
-                writeReg(registers::ASRC_PWR, &asrc_pwr, sizeof(asrc_pwr));
-
-                // DMIC_CTRL - reset val (32 BCLKs?)
-                uint8_t dmic_pwr = 0x03; // DMIC Channel 0 & 1
-                writeReg(registers::DMIC_PWR, &dmic_pwr, sizeof(dmic_pwr));
-
-                // SPT0_ROUTE0 - i2s output route
-                // uint8_t spt0_route0 = 39; // DMIC Channel 0
-                // writeReg(registers::SPT0_ROUTE0, &spt0_route0, sizeof(spt0_route0));
-
-                // uint8_t spt0_route1 = 40; // DMIC Channel 1
-                // writeReg(registers::SPT0_ROUTE1, &spt0_route1, sizeof(spt0_route1));
-
-                uint8_t fdec_pwr = 0x03; // FDEC0_EN | FDEC1_EN
-                writeReg(registers::FDEC_PWR, &fdec_pwr, sizeof(fdec_pwr));
-
-                uint8_t fdec_ctrl1 = 0x24; // 192khz to 48kHz
-                writeReg(registers::FDEC_CTRL1, &fdec_ctrl1, sizeof(fdec_ctrl1));
-
-                uint8_t fdec_route0 = 39; // DMIC Channel 0
-                writeReg(registers::FDEC_ROUTE0, &fdec_route0, sizeof(fdec_route0));
-                
-                uint8_t fdec_route1 = 40; // DMIC Channel 1
-                writeReg(registers::FDEC_ROUTE1, &fdec_route1, sizeof(fdec_route1));
-
-                uint8_t ascro0_route = 39; // FDEC Channel 0
-                writeReg(registers::ASRCO_ROUTE0, &ascro0_route, sizeof(ascro0_route));
-
-                uint8_t ascro1_route = 40; // FDEC Channel 1
-                writeReg(registers::ASRCO_ROUTE1, &ascro1_route, sizeof(ascro1_route));
-
-                /*uint8_t fint_pwr = 0x01; // FINT0_EN
-                writeReg(registers::FINT_PWR, &fint_pwr, sizeof(fint_pwr));
-
-                uint8_t fint_ctrl1 = 0x42; // 48kHz to 192kHz
-                writeReg(registers::FINT_CTRL1, &fint_ctrl1, sizeof(fint_ctrl1));
-
-                uint8_t fint_route0 = 75; // EQ
-                writeReg(registers::FINT_ROUTE0, &fint_route0, sizeof(fint_route0));*/
-
-                uint8_t spt0_route0 = 32; // ASCRO 0
-                writeReg(registers::SPT0_ROUTE0, &spt0_route0, sizeof(spt0_route0));
-
-                uint8_t spt0_route1 = 33; // ASCRO 1
-                writeReg(registers::SPT0_ROUTE1, &spt0_route1, sizeof(spt0_route1));
-
-                uint8_t dmic_vol = 0x20; // 12dB
-                // DMIC channel 0 - outer mic
-                // DMIC channel 1 - inner mic
-                writeReg(registers::DMIC_VOL0, &dmic_vol, sizeof(dmic_vol));
-                writeReg(registers::DMIC_VOL1, &dmic_vol, sizeof(dmic_vol));
-
-                uint8_t dmic_ctrl1 = 0x33; // ... | 3.072 MHz
-                writeReg(registers::DMIC_CTRL1, &dmic_ctrl1, sizeof(dmic_ctrl1));
-
-                uint8_t dmic_ctrl2 = 0x04; // 192kHz
-                writeReg(registers::DMIC_CTRL2, &dmic_ctrl2, sizeof(dmic_ctrl2));
-        } else {
-                // I2S_IN enable
-                uint8_t sai_clk_pwr = 0x01;
-                writeReg(registers::SAI_CLK_PWR, &sai_clk_pwr, sizeof(sai_clk_pwr));
-
-                uint8_t asrc_pwr = 0x1; // ASRCI0_EN 
-                writeReg(registers::ASRC_PWR, &asrc_pwr, sizeof(asrc_pwr));
-        }
-
-        uint8_t dac_route = DAC_ROUTE_I2S;
-
-#if CONFIG_EQAULIZER_DSP
-        setup_EQ();
-        dac_route = DAC_ROUTE_EQ;
-
-#if CONFIG_FDSP
-        setup_FDSP();
-        dac_route = DAC_ROUTE_DSP_CH(0);
-#endif
-#endif
-        writeReg(registers::DAC_ROUTE0, &dac_route, sizeof(dac_route));
-
-        setup_DAC();
 
         LOG_DBG("DAC booted successfully");
 
         return 0;
 }
 
+/* 49.152 MHz from the frequency multiplier, the PLL stays off. */
+int ADAU1860::setup_clock() {
+        int32_t err;
+
+        // bypass the multiplier until it is running
+        err = adi_lark_clk_set_mclk_freq(&device, API_LARK_MCLK_FREQ_49P152, true);
+        LARK_ERROR_RETURN(err);
+        err = wait_status2(&device, STATUS2_POWER_UP_COMPLETE);
+        LARK_ERROR_RETURN(err);
+
+        err = adi_lark_clk_enable_2x_output(&device, true);
+        LARK_ERROR_RETURN(err);
+        err = adi_lark_clk_set_mclk_freq(&device, API_LARK_MCLK_FREQ_49P152, false);
+        LARK_ERROR_RETURN(err);
+
+        return wait_status2(&device, STATUS2_POWER_UP_COMPLETE | STATUS2_FM_CLK_READY);
+}
+
+int ADAU1860::init_codec() {
+        int32_t err;
+
+        device = {};
+        device.cp_mode = API_LARK_CP_I2C;
+        device.read = adau_read;
+        device.write = adau_write;
+
+        k_msleep(35); // CM rise time (see datasheet)
+
+        // Non self-boot
+        err = adi_lark_pmu_enable_dlycnt_byp(&device, true);
+        LARK_ERROR_RETURN(err);
+
+        // Power saving
+        err = adi_lark_pmu_enable_cm_pin_fast_charge(&device, false);
+        LARK_ERROR_RETURN(err);
+
+        err = setup_clock();
+        LARK_ERROR_RETURN(err);
+
+        // The HiFi 3z is not used: TDSP_RUN is set after a reset, and Hibernate 1
+        // keeps the SOC domain with the HiFi 3z powered off.
+        err = adi_lark_tdsp_enable_run(&device, false);
+        LARK_ERROR_RETURN(err);
+        err = adi_lark_pmu_set_chip_power_mode(&device, API_LARK_PWR_MODE_HIBERNATE1);
+        LARK_ERROR_RETURN(err);
+        err = adi_lark_pmu_enable_master_block(&device, true);
+        LARK_ERROR_RETURN(err);
+
+        err = adi_lark_sap_set_slot_width(&device, 0, API_LARK_SAP_CTRL_SLOT_WIDTH_16);
+        LARK_ERROR_RETURN(err);
+
+        err = adi_lark_sap_enable_chnl_input(&device, 0, true);
+        LARK_ERROR_RETURN(err);
+
+        if (IS_ENABLED(CONFIG_STREAM_BIDIRECTIONAL) && (CONFIG_AUDIO_DEV == HEADSET)) {
+                err = adi_lark_sap_enable_chnl_output(&device, 0, true);
+                LARK_ERROR_RETURN(err);
+                err = adi_lark_dmic_enable_clock_power_on(&device, true);
+                LARK_ERROR_RETURN(err);
+
+                // ASRCO1 | ASRCO0 | ASRCI0
+                err = adi_lark_asrc_enable_multi_chnls_power_on(&device, 0x31, true);
+                LARK_ERROR_RETURN(err);
+                // DMIC channel 0 (outer mic) and 1 (inner mic)
+                err = adi_lark_dmic_enable_multi_chnls_power_on(&device, 0x03, true);
+                LARK_ERROR_RETURN(err);
+
+                err = adi_lark_fdec_enable_multi_chnls_power_on(&device, 0x03, true);
+                LARK_ERROR_RETURN(err);
+                err = adi_lark_fdec_select_pair_chnls_fs(&device,
+                        API_LARK_FDEC_PAIR_CHNL_0_1, API_LARK_FDEC_IN_FS_192K,
+                        API_LARK_FDEC_OUT_FS_48K);
+                LARK_ERROR_RETURN(err);
+                err = adi_lark_fdec_select_chnl_route(&device, 0, API_LARK_FDEC_ROUTE_DMIC0);
+                LARK_ERROR_RETURN(err);
+                err = adi_lark_fdec_select_chnl_route(&device, 1, API_LARK_FDEC_ROUTE_DMIC1);
+                LARK_ERROR_RETURN(err);
+
+                err = adi_lark_asrc_select_asrco_route(&device, 0, API_LARK_ASRCO_ROUTE_FDEC0);
+                LARK_ERROR_RETURN(err);
+                err = adi_lark_asrc_select_asrco_route(&device, 1, API_LARK_ASRCO_ROUTE_FDEC1);
+                LARK_ERROR_RETURN(err);
+
+                err = adi_lark_sap_select_out_route(&device, 0, 0,
+                                                    API_LARK_SAP_OUT_ROUTE_FROM_ASRCO0);
+                LARK_ERROR_RETURN(err);
+                err = adi_lark_sap_select_out_route(&device, 0, 1,
+                                                    API_LARK_SAP_OUT_ROUTE_FROM_ASRCO1);
+                LARK_ERROR_RETURN(err);
+
+                err = adi_lark_dmic_set_channel_volume(&device, 0, 0x20); // 12dB
+                LARK_ERROR_RETURN(err);
+                err = adi_lark_dmic_set_channel_volume(&device, 1, 0x20);
+                LARK_ERROR_RETURN(err);
+                err = adi_lark_clk_set_dmic_clk_rate(&device, API_LARK_DMIC_CLK_RATE_3072KHZ);
+                LARK_ERROR_RETURN(err);
+                err = adi_lark_clk_set_dmic_clk1_rate(&device, API_LARK_DMIC_CLK_RATE_3072KHZ);
+                LARK_ERROR_RETURN(err);
+                err = adi_lark_dmic_set_channel_out_sample_rate(
+                        &device, 0, API_LARK_DMIC_OUT_SAMPLE_RATE_192KHZ);
+                LARK_ERROR_RETURN(err);
+        } else {
+                err = adi_lark_asrc_enable_chnl_power_on(&device, API_LARK_ASRC_CHNL_ASRCI0, true);
+                LARK_ERROR_RETURN(err);
+        }
+
+        adi_lark_dac_input_route_e dac_route = API_LARK_DAC_ROUTE_SAI0_00;
+
+#if CONFIG_EQAULIZER_DSP
+        err = setup_EQ();
+        LARK_ERROR_RETURN(err);
+        dac_route = API_LARK_DAC_ROUTE_EQ;
+
+#if CONFIG_FDSP
+        err = setup_FDSP();
+        LARK_ERROR_RETURN(err);
+        dac_route = API_LARK_DAC_ROUTE_FDSP0;
+#endif
+#endif
+        err = adi_lark_dac_select_input_route(&device, dac_route);
+        LARK_ERROR_RETURN(err);
+
+        return setup_DAC();
+}
+
 int ADAU1860::setup_DAC() {
+        int32_t err;
+
         //Headphone power on
-        uint8_t headphone_power = 0x10; // DAC/HP channel 0 enabled
-        writeReg(registers::ADC_DAC_HP_PWR, &headphone_power, sizeof(headphone_power));
+        err = adi_lark_dac_enable_power_on(&device, true);
+        LARK_ERROR_RETURN(err);
 
-        // low voltage 
-        uint8_t lvmode = 0x03; //HP_LVMODE_EN | HP_LVMODE_CM_EN
-        writeReg(registers::HP_LVMODE_CTRL1, &lvmode, sizeof(lvmode));
+        // low voltage
+        err = adi_lark_hpamp_enable_lvm_mode(&device, true);
+        LARK_ERROR_RETURN(err);
+        err = adi_lark_hpamp_enable_lvm_mode_cm(&device, true);
+        LARK_ERROR_RETURN(err);
+        err = adi_lark_hpamp_select_voltage_mode(&device, API_LARK_HPAMP_SWITCH_TO_LVM);
+        LARK_ERROR_RETURN(err);
+        err = adi_lark_hpamp_enable_ldo(&device, true);
+        LARK_ERROR_RETURN(err);
 
-        //uint8_t lvmode_ctrl2 = 0x31;
-        //writeReg(registers::HP_LVMODE_CTRL2, &lvmode_ctrl2, sizeof(lvmode_ctrl2));
+        err = adi_lark_dac_set_sample_rate(&device, API_LARK_DAC_SAMPLE_RATE_192KHz);
+        LARK_ERROR_RETURN(err);
 
-        uint8_t lvmode_ctrl3 = 0x01;
-        writeReg(registers::HP_LVMODE_CTRL3, &lvmode_ctrl3, sizeof(lvmode_ctrl3));
-
-        uint8_t hpldo_ctrl = 0x01;
-        writeReg(registers::HPLDO_CTRL, &hpldo_ctrl, sizeof(hpldo_ctrl));
-
-        uint8_t dac_ctrl1 = 0x04; // 192kz
-        writeReg(registers::DAC_CTRL1, &dac_ctrl1, sizeof(dac_ctrl1));
-
-        // DAC_NOISE_CTRL1&2
-        uint8_t dac_noise_1 = 0x10;
-        uint8_t dac_noise_2 = 0x02;
-        writeReg(registers::DAC_NOISE_CTRL1, &dac_noise_1, sizeof(dac_noise_1));
-        writeReg(registers::DAC_NOISE_CTRL2, &dac_noise_2, sizeof(dac_noise_2));
-
+        // The SDK has no functions for these analog settings.
+        err = adi_lark_hal_bf_write(&device, BF_DAC_LOW_NOISE_EN1_INFO, 1);
+        LARK_ERROR_RETURN(err);
+        err = adi_lark_hal_bf_write(&device, BF_DAC_LOW_NOISE_EN2_INFO, 1);
+        LARK_ERROR_RETURN(err);
         // high performance
-        uint8_t pb_ctrl = 0x02;
-        writeReg(registers::PB_CTRL, &pb_ctrl, sizeof(pb_ctrl));
+        err = adi_lark_hal_bf_write(&device, BF_PB_POWER_CTRL_INFO, 2);
+        LARK_ERROR_RETURN(err);
 
 #if CONFIG_FDSP
         // set volume
-        uint8_t dac_vol = 0xFF - MAX_VOLUME_REG_VAL;
-        writeReg(registers::DAC_VOL0, &dac_vol, sizeof(dac_vol));
+        err = adi_lark_dac_set_volume(&device, 0xFF - MAX_VOLUME_REG_VAL);
+        LARK_ERROR_RETURN(err);
 
-        // Unmute DAC
-        uint8_t dac_ctrl2 = 0x0;
-        dac.writeReg(registers::DAC_CTRL2, &dac_ctrl2, sizeof(dac_ctrl2));
+        // Unmute DAC, volume and mute are handled by the FDSP
+        err = adi_lark_dac_set_volume_control(&device, false, false);
+        LARK_ERROR_RETURN(err);
+        err = adi_lark_dac_enable_mute(&device, false);
+        LARK_ERROR_RETURN(err);
 #endif
 
         return 0;
 }
 
 int ADAU1860::setup_EQ() {
-        // EQ_CFG - engine running
-        // stop EQ
-        uint8_t eq_cfg = 0x00;
-        writeReg(registers::EQ_CFG, &eq_cfg, sizeof(eq_cfg));
+        int32_t err;
 
-        // clear EQ
-        eq_cfg = 0x10;
-        writeReg(registers::EQ_CFG, &eq_cfg, sizeof(eq_cfg));
+        // stop and clear EQ
+        err = adi_lark_eq_enable_run(&device, false);
+        LARK_ERROR_RETURN(err);
+        err = adi_lark_eq_clear_param_ram(&device);
+        LARK_ERROR_RETURN(err);
 
-        // clear done check
-        uint8_t eq_status = 0;
-        while (eq_status != 0x1) {
-                readReg(registers::EQ_STATUS, &eq_status, sizeof(eq_status));
+        // Not adi_lark_eq_get_param_ram_clear_status(): it reads the latched
+        // interrupt flag, which can still be set from an earlier clear.
+        const int64_t deadline = k_uptime_get() + CODEC_READY_TIMEOUT_MS;
+        uint32_t clear_done = 0;
+        while (true) {
+                err = adi_lark_hal_bf_read(&device, BF_EQ_CLEAR_DONE_INFO, &clear_done);
+                LARK_ERROR_RETURN(err);
+                if (clear_done) break;
+                if (k_uptime_get() >= deadline) {
+                        LOG_ERR("EQ memory not cleared");
+                        return -ETIMEDOUT;
+                }
                 k_usleep(100);
         }
 
-        // EQ_ROUTE - ASRCI channel 0
-        uint8_t eq_route = 64; // ASRCI channel 0
-        writeReg(registers::EQ_ROUTE, &eq_route, sizeof(eq_route));
-
-        // EQ_ROUTE - serial port 0 channel 0
-        // uint8_t eq_cfg = 0x10; // Serial port 0 channel 0
-        // writeReg(registers::EQ_CFG, &eq_cfg, sizeof(eq_cfg));
+        err = adi_lark_eq_select_route(&device, API_LARK_EQ_ROUTE_ASRCI_0);
+        LARK_ERROR_RETURN(err);
 
         // set Eq params
-        writeReg(EQ_PROG_MEM, (uint8_t*) eq_program, sizeof(eq_program));
-        writeReg(EQ_BANK_0, (uint8_t*) eq_param_bank0, sizeof(eq_param_bank0));
-        writeReg(EQ_BANK_1, (uint8_t*) eq_param_bank1, sizeof(eq_param_bank1));
+        err = adi_lark_hal_mem_write(&device, EQ_PROG_MEM, (uint8_t*) eq_program, sizeof(eq_program));
+        LARK_ERROR_RETURN(err);
+        err = adi_lark_hal_mem_write(&device, EQ_BANK_0, (uint8_t*) eq_param_bank0, sizeof(eq_param_bank0));
+        LARK_ERROR_RETURN(err);
+        err = adi_lark_hal_mem_write(&device, EQ_BANK_1, (uint8_t*) eq_param_bank1, sizeof(eq_param_bank1));
+        LARK_ERROR_RETURN(err);
 
         // activate eq
-        eq_cfg = 0x01;
-        writeReg(registers::EQ_CFG, &eq_cfg, sizeof(eq_cfg));
+        err = adi_lark_eq_sel_param_ram(&device, 0);
+        LARK_ERROR_RETURN(err);
+        err = adi_lark_eq_enable_run(&device, true);
+        LARK_ERROR_RETURN(err);
 
         return 0;
 }
 
 int ADAU1860::setup_FDSP() {
-        uint8_t dsp_pwr = 0x1;
-        writeReg(registers::DSP_PWR, &dsp_pwr, sizeof(dsp_pwr));
+        int32_t err;
 
-        writeReg(FDSP_PROG_MEM, (uint8_t*) fdsp_program, sizeof(fdsp_program));
+        err = adi_lark_fdsp_enable_power_on(&device, true);
+        LARK_ERROR_RETURN(err);
+
+        err = adi_lark_hal_mem_write(&device, FDSP_PROG_MEM, (uint8_t*) fdsp_program, sizeof(fdsp_program));
+        LARK_ERROR_RETURN(err);
 
         for (int i = 0; i < FDSP_NUM_PARAMS; i++) {
-                writeReg(FDSP_BANK_A(i), (uint8_t*) fdsp_param_bank_a[i], sizeof(fdsp_param_bank_a[i]));
-                writeReg(FDSP_BANK_B(i), (uint8_t*) fdsp_param_bank_b[i], sizeof(fdsp_param_bank_b[i]));
-                writeReg(FDSP_BANK_C(i), (uint8_t*) fdsp_param_bank_c[i], sizeof(fdsp_param_bank_c[i]));
+                err = adi_lark_hal_mem_write(&device, FDSP_BANK_A(i), (uint8_t*) fdsp_param_bank_a[i], sizeof(fdsp_param_bank_a[i]));
+                LARK_ERROR_RETURN(err);
+                err = adi_lark_hal_mem_write(&device, FDSP_BANK_B(i), (uint8_t*) fdsp_param_bank_b[i], sizeof(fdsp_param_bank_b[i]));
+                LARK_ERROR_RETURN(err);
+                err = adi_lark_hal_mem_write(&device, FDSP_BANK_C(i), (uint8_t*) fdsp_param_bank_c[i], sizeof(fdsp_param_bank_c[i]));
+                LARK_ERROR_RETURN(err);
         }
 
-        uint8_t fdsp_ctrl4 = 2; // framrate source DMIC01
-        writeReg(registers::FDSP_CTRL4, &fdsp_ctrl4, sizeof(fdsp_ctrl4));
+        // bank switches ramp over 20 ms
+        err = adi_lark_fdsp_config_bank_switch_settings(&device, API_LARK_FDSP_PARAM_SWICTH_RAMP,
+                                                        API_LARK_FDSP_RAMP_RATE_0P02SEC, false, 63);
+        LARK_ERROR_RETURN(err);
 
-        /* uint8_t fdsp_ctrl4 = 15; // fixed frame rate
-        writeReg(registers::FDSP_CTRL4, &fdsp_ctrl4, sizeof(fdsp_ctrl4));
-
-        uint8_t fdsp_ctrl5 = 0xFF; // fixed frame rate
-        writeReg(registers::FDSP_CTRL5, &fdsp_ctrl5, sizeof(fdsp_ctrl5));
-
-        uint8_t fdsp_ctrl6 = 0x01; // fixed frame rate
-        writeReg(registers::FDSP_CTRL6, &fdsp_ctrl6, sizeof(fdsp_ctrl6));*/
+        // framerate source DMIC01, the divider (reset value) is only used for a fixed rate
+        err = adi_lark_fdsp_set_rate(&device, API_LARK_FDSP_RATE_SRC_DMIC0_1, 0x7F);
+        LARK_ERROR_RETURN(err);
 
         // run dsp
-        uint8_t fdsp_run = 0x1;
-        writeReg(registers::FDSP_RUN, &fdsp_run, sizeof(fdsp_run));
+        err = adi_lark_fdsp_enable_run(&device, true);
+        LARK_ERROR_RETURN(err);
 
         return 0;
 }
 
+int ADAU1860::tdsp_boot(const struct tdsp_segment *segments, size_t num_segments, uint32_t reset_vector) {
+        codec_lock_guard guard;
+        int32_t err;
+
+        if (!_active) return -EAGAIN;
+        if (segments == NULL || num_segments == 0) return -EINVAL;
+
+        err = adi_lark_tdsp_enable_run(&device, false);
+        LARK_ERROR_RETURN(err);
+
+        // The HiFi 3z and its memory are in the SOC domain.
+        err = adi_lark_pmu_set_chip_power_mode(&device, API_LARK_PWR_MODE_ACTIVE);
+        LARK_ERROR_RETURN(err);
+        err = wait_status2(&device, STATUS2_POWER_UP_COMPLETE);
+        LARK_ERROR_RETURN(err);
+
+        for (size_t i = 0; i < num_segments; i++) {
+                // The SDK does not modify the source buffer.
+                err = adi_lark_hal_mem_write(&device, segments[i].addr,
+                                             const_cast<uint8_t *>(segments[i].data), segments[i].len);
+                LARK_ERROR_RETURN(err);
+        }
+
+        err = adi_lark_tdsp_set_alt_vec(&device, true, reset_vector);
+        LARK_ERROR_RETURN(err);
+        err = adi_lark_tdsp_enable_run(&device, true);
+        LARK_ERROR_RETURN(err);
+
+        return adi_lark_tdsp_reset(&device);
+}
+
+int ADAU1860::tdsp_stop() {
+        codec_lock_guard guard;
+        int32_t err;
+
+        if (!_active) return 0;
+
+        err = adi_lark_tdsp_enable_run(&device, false);
+        LARK_ERROR_RETURN(err);
+
+        return adi_lark_pmu_set_chip_power_mode(&device, API_LARK_PWR_MODE_HIBERNATE1);
+}
+
 int ADAU1860::end() {
+        codec_lock_guard guard;
         int ret;
 
         if (!_active) return 0;
@@ -377,15 +445,17 @@ int ADAU1860::end() {
 }
 
 int ADAU1860::setup() {
+        codec_lock_guard guard;
         // UG-2257 STATUS2: power-up complete, SPT0 lock, ASRC input lock,
         // and frequency-multiplier ready. PLL_LOCK is not used in FM mode.
-        constexpr uint8_t required = (1 << 7) | (1 << 4) | (1 << 2) | (1 << 1);
+        constexpr uint32_t required = STATUS2_POWER_UP_COMPLETE | STATUS2_SPT0_LOCK |
+                                      STATUS2_ASRCI_LOCK | STATUS2_FM_CLK_READY;
         const int64_t deadline = k_uptime_get() + 1000;
         int64_t stable_since = -1;
 
         while (true) {
-                uint8_t status = 0;
-                if (!readReg(registers::STATUS2, &status, sizeof(status))) {
+                uint32_t status = 0;
+                if (adi_lark_hal_reg_read(&device, REG_STATUS2_ADDR, &status) != API_LARK_ERROR_OK) {
                         return -EIO;
                 }
                 const int64_t now = k_uptime_get();
@@ -406,43 +476,31 @@ int ADAU1860::setup() {
 }
 
 int ADAU1860::mute(bool active) {
+        codec_lock_guard guard;
 #if CONFIG_FDSP
         // Unmute I2S Datapath
-        int ret;
-        ret = fdsp_mute(active);
-        return ret;
+        return fdsp_mute(active);
 #else
-        uint8_t status = 0;
-        readReg(registers::DAC_CTRL2, &status, sizeof(status));
-
-        // clear last bit
-        status &= ~(1 << 6);
-        if (active) status |= (1 << 6); // 1 << 7 force mute
-
-        writeReg(registers::DAC_CTRL2, &status, sizeof(status));
-
-        return 0;
+        // soft mute, adi_lark_dac_enable_mute() would also force it
+        return adi_lark_hal_bf_write(&device, BF_DAC0_MUTE_INFO, active ? 1 : 0);
 #endif
 }
 
 int ADAU1860::fdsp_safe_load(sl_address safe_load_address, safe_load_params params, bool update_inactive) {
+        codec_lock_guard guard;
+
         // TODO: not working
         if (update_inactive) {
                 // write to non active banks
                 for (int i = 0; i < FDSP_NUM_BANKS; i++) {
                         if (i == _active_bank) continue;
-                        writeReg(FDSP_BANK(i, safe_load_address), (uint8_t *) params, sizeof(safe_load_params));
+                        int32_t err = adi_lark_hal_mem_write(&device, FDSP_BANK(i, safe_load_address),
+                                                             (uint8_t *) params, sizeof(safe_load_params));
+                        LARK_ERROR_RETURN(err);
                 }
         }
 
-        uint8_t _address = safe_load_address;
-        writeReg(registers::FDSP_SL_ADDR, &_address, sizeof(_address));
-        writeReg(registers::FDSP_SL_P0_0, (uint8_t *) params, sizeof(safe_load_params));
-
-        uint8_t val = 1;
-        writeReg(registers::FDSP_SL_UPDATE, &val, sizeof(val));
-        
-        return 0;
+        return adi_lark_fdsp_safeload(&device, (uint8_t) safe_load_address, params);
 }
 
 int ADAU1860::fdsp_safe_load(sl_address safe_load_address, int n, uint32_t param, bool update_inactive) {
@@ -454,29 +512,22 @@ int ADAU1860::fdsp_safe_load(sl_address safe_load_address, int n, uint32_t param
 
         params[n] = param;
 
-        fdsp_safe_load(safe_load_address, params, update_inactive);
-
-        return 0;
+        return fdsp_safe_load(safe_load_address, params, update_inactive);
 }
 
 int ADAU1860::fdsp_mute(bool active) {
         uint32_t val = active ? 0x00000000 : 0x08000000;
-        fdsp_safe_load(MUTE, 4, val, false);
 
-        return 0;
+        return fdsp_safe_load(MUTE, 4, val, false);
 }
 
 int ADAU1860::set_volume(uint8_t volume) {
+        codec_lock_guard guard;
 #if CONFIG_FDSP
         // Unmute I2S Datapath
-        int ret;
-        ret = fdsp_set_volume(volume);
-        return ret;
+        return fdsp_set_volume(volume);
 #else
-        uint8_t dac_vol = 0xFF-volume;
-        writeReg(registers::DAC_VOL0, &dac_vol, sizeof(dac_vol)); // unmute
-
-        return 0;
+        return adi_lark_dac_set_volume(&device, 0xFF - volume);
 #endif
 }
 
@@ -485,120 +536,51 @@ int ADAU1860::fdsp_set_volume(uint8_t volume) {
         float _val = ((float) (1<<27)) * powf(10.f, -3.f * (((float) (0xFF - volume)) / 255.f)); 
         uint32_t val = MIN(_val, (1 << 27));
 
-        fdsp_safe_load(VOLUME, 4, val, false);
-
-        return 0;
+        return fdsp_safe_load(VOLUME, 4, val, false);
 }
 
 #if CONFIG_FDSP
 int ADAU1860::fdsp_bank_select(uint8_t bank) {
-        uint8_t val;
+        codec_lock_guard guard;
 
+        int32_t err = adi_lark_fdsp_select_param_bank(&device, (adi_lark_fdsp_param_bank_e) bank);
+        LARK_ERROR_RETURN(err);
         _active_bank = bank;
-        readReg(registers::FDSP_CTRL1, &val, sizeof(val));
-        val &= ~(0x03); // clear bank bits
-        val |= (bank & 0x03); // set bank bits
-        writeReg(registers::FDSP_CTRL1, &bank, sizeof(bank));
 
         return 0;
 }
 #endif
 
 uint8_t ADAU1860::get_volume() {
-        uint8_t dac_vol = 0;
-        readReg(registers::DAC_VOL0, &dac_vol, sizeof(dac_vol));
-        return 0xFF-dac_vol;
+        codec_lock_guard guard;
+        uint32_t dac_vol = 0;
+
+        (void)adi_lark_hal_bf_read(&device, BF_DAC0_VOL_INFO, &dac_vol);
+        return 0xFF - (uint8_t) dac_vol;
 }
 
 uint8_t ADAU1860::fdsp_get_volume() {
-        uint8_t dac_vol = 0;
-        readReg(registers::DAC_VOL0, &dac_vol, sizeof(dac_vol));
-        return 0xFF-dac_vol;
+        return get_volume();
 }
 
 int ADAU1860::mic_gain_write(uint8_t channel, uint8_t gain) {
-        uint32_t reg = (channel == 0) ? registers::DMIC_VOL0 : registers::DMIC_VOL1;
-        return writeReg(reg, &gain, sizeof(gain));
+        codec_lock_guard guard;
+
+        return adi_lark_dmic_set_channel_volume(&device, (channel == 0) ? 0 : 1, gain);
 }
 
 uint8_t ADAU1860::mic_gain_read(uint8_t channel) {
-        uint8_t val = 0;
-        uint32_t reg = (channel == 0) ? registers::DMIC_VOL0 : registers::DMIC_VOL1;
-        readReg(reg, &val, sizeof(val));
-        return val;
+        codec_lock_guard guard;
+        uint32_t val = 0;
+
+        (void)adi_lark_hal_reg_read(&device, (channel == 0) ? REG_DMIC_VOL0_ADDR : REG_DMIC_VOL1_ADDR, &val);
+        return (uint8_t) val;
 }
 
 int ADAU1860::soft_reset(bool full_reset) {
-        int ret = 0;
+        codec_lock_guard guard;
 
-        uint8_t status = 0x1;
-        if (!full_reset) status <<= 4;
-        writeReg(registers::RESETS, &status, sizeof(status));
-        return ret;
-}
-
-bool ADAU1860::readReg(uint32_t reg, uint8_t * buffer, uint16_t len) {
-        int ret;
-        struct i2c_msg msg[2];
-
-        // 32-Bit-Adresse in ein Byte-Array umwandeln (Big-Endian)
-        uint8_t addr_buf[4] = {
-                (uint8_t)((reg >> 24) & 0xFF),
-                (uint8_t)((reg >> 16) & 0xFF),
-                (uint8_t)((reg >> 8) & 0xFF),
-                (uint8_t)(reg & 0xFF),
-        };
-
-	msg[0].buf = addr_buf;
-	msg[0].len = sizeof(addr_buf);
-	msg[0].flags = I2C_MSG_WRITE;
-
-	msg[1].buf = buffer;
-	msg[1].len = len;
-	msg[1].flags = I2C_MSG_RESTART | I2C_MSG_READ | I2C_MSG_STOP;
-
-        _i2c->aquire();
-
-        // Adresse senden und Daten lesen
-        ret = i2c_transfer(_i2c->master, msg, 2, address);
-        if (ret) {
-                LOG_WRN("I2C read failed: %d", ret);
-        }
-        _i2c->release();
-
-        return (ret == 0);
-
-}
-
-int ADAU1860::writeReg(uint32_t reg, uint8_t *buffer, uint16_t len) {
-        int ret;
-        struct i2c_msg msg[2];
-
-        uint8_t addr_buf[4] = {
-                (uint8_t)((reg >> 24) & 0xFF),
-                (uint8_t)((reg >> 16) & 0xFF),
-                (uint8_t)((reg >> 8) & 0xFF),
-                (uint8_t)(reg & 0xFF),
-        };
-
-	msg[0].buf = addr_buf;
-	msg[0].len = sizeof(addr_buf);
-	msg[0].flags = I2C_MSG_WRITE;
-
-	msg[1].buf = buffer;
-	msg[1].len = len;
-	msg[1].flags = I2C_MSG_WRITE | I2C_MSG_STOP;
-
-        _i2c->aquire();
-
-	ret = i2c_transfer(_i2c->master, msg, 2, address);
-        if (ret) {
-                LOG_WRN("I2C write failed: %d", ret);
-        }
-
-        _i2c->release();
-
-        return ret;
+        return adi_lark_device_reset_device(&device, full_reset);
 }
 
 #ifdef NOISE_GATE_ACTIVE
