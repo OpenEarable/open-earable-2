@@ -106,8 +106,8 @@ jobs:
           cp zephyr-workspace/build/merged_openearable_v2_nrf5340_cpunet.hex "$firmware_dir/build_fota/"
           cp zephyr-workspace/build/open-earable-v2/zephyr/zephyr.elf "$firmware_dir/openearable_v2_cpuapp.elf"
           cp zephyr-workspace/build/ipc_radio/zephyr/zephyr.elf "$firmware_dir/openearable_v2_cpunet.elf"
-          cp zephyr-workspace/open-earable-v2/tools/flash/flash_fota.sh "$firmware_dir/tools/flash/"
-          printf '%s\n' 'From this directory, run: bash tools/flash/flash_fota.sh --snr <J-Link serial>' \
+          cp zephyr-workspace/open-earable-v2/tools/flash/flash.sh "$firmware_dir/tools/flash/"
+          printf '%s\n' 'From this directory, run: bash tools/flash/flash.sh --snr <J-Link serial> --build build_fota' \
             'The build_fota images include both cores and their bootloaders. The ELFs are for debugging.' \
             > "$firmware_dir/FLASH.txt"
           cp $(pwd)/zephyr-workspace/build/dfu_application.zip $(pwd)/workflow-board-temp/build-output/openearable_v2_fota.zip

@@ -2,14 +2,12 @@
 
 Keep the earables powered by USB or a charged battery. J-Link scripts require
 SEGGER's J-Link software and Nordic's `nrfjprog` on `PATH`; list probes with
-`nrfjprog --ids`. Run the existing single-device scripts from the repository
-root.
+`nrfjprog --ids`. Run `flash_fota.ps1` from the repository root.
 
 | Script | Purpose | Images / connection |
 | --- | --- | --- |
-| `flash_fota.sh` | Flash one device with FOTA support | `build_fota/`, one J-Link |
-| `flash_fota.ps1` | PowerShell equivalent of `flash_fota.sh` | `build_fota/`, one J-Link |
-| `flash.sh` | Flash one device with the standard build | `build/`, one J-Link |
+| `flash.sh` | Flash one device with any build | Directory given with `--build`, one J-Link |
+| `flash_fota.ps1` | PowerShell equivalent of `flash.sh` for the FOTA build | `build_fota/`, one J-Link |
 | `recover.sh` | Erase/unlock both nRF5340 cores; does not install firmware | One J-Link |
 | `mcumgr_upload.sh` | Upload and test signed application/network images, then reset | Serial SMP connection; no J-Link |
 | `flash_pair.sh` | Flash two devices concurrently and provision a left/right pair | `build_fota/`, two J-Links |
@@ -20,30 +18,30 @@ The J-Link flashers require both merged HEX files:
 names, `merged.hex` and `merged_CPUNET.hex`. Build with merged images enabled
 (`SB_CONFIG_MERGED_HEX_FILES=y`). A FOTA ZIP alone is not a complete J-Link image.
 
-## One device: `flash_fota.sh`, `flash.sh`, `flash_fota.ps1`
+## One device: `flash.sh`, `flash_fota.ps1`
 
 ```bash
 # Retain the existing UICR side, hardware and pair configuration:
-bash tools/flash/flash_fota.sh --snr 123456789
+bash tools/flash/flash.sh --snr 123456789 --build build_fota
 # Configure a left device explicitly:
-bash tools/flash/flash_fota.sh --snr 123456789 --left --hw 2.0.1
+bash tools/flash/flash.sh --snr 123456789 --build build_fota --left --hw 2.0.1
 ```
 
 | Bash option | PowerShell option | Meaning |
 | --- | --- | --- |
 | `--snr SERIAL` | `-Snr SERIAL` | Required J-Link serial |
+| `--build DIR` | — | Required build directory, absolute or relative to the repository; `--build-dir` also works |
 | `--left` / `--right` | `-Left` / `-Right` | Choose one side; omit both to back up and restore UICR |
 | `--hw x.y.z` | `-Hw x.y.z` | Requires a side; defaults to `2.0.0` when a side is supplied |
 | `--standalone` | `-Standalone` | Requires a side; configure independent operation |
 | — | `-Chip NRF53` | Chip family; default `NRF53` |
 | — | `-Clockspeed 8000` | SWD speed in kHz; default `8000` |
 
-All three erase phone bonds. Supplying a side skips UICR restoration, so existing
+Both erase phone bonds. Supplying a side skips UICR restoration, so existing
 pair configuration is erased. Omitting both side flags restores UICR, but does
 not preserve phone bonds. The single-device scripts share
-`tools/flash/uicr_backup.hex`; do not run them concurrently. The FOTA scripts use
-a pin reset, a five-second wait and an application reset; `flash.sh` uses a
-single system reset.
+`tools/flash/uicr_backup.hex`; do not run them concurrently. Both end with
+a pin reset, a five-second wait and an application reset.
 
 ## Recovery and serial updates
 

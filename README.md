@@ -89,25 +89,17 @@
 
 11. **Build and Flash**
    - Click on `Generate and Build` and wait for the application to build (this will take some time)
-   - Rebuild existing configurations to generate the per-core `merged_openearable_v2_nrf5340_cpuapp.hex` and `merged_openearable_v2_nrf5340_cpunet.hex` files used by the flash scripts. Both scripts also accept the previous `merged.hex` / `merged_CPUNET.hex` layout.
+   - Rebuild existing configurations to generate the per-core `merged_openearable_v2_nrf5340_cpuapp.hex` and `merged_openearable_v2_nrf5340_cpunet.hex` files used by the flash scripts. They also accept the previous `merged.hex` / `merged_CPUNET.hex` layout.
    - Make sure your device is charged or powered via USB. If the battery is fully discharged, the charging management IC will no longer supply power to the MCU from the battery, so you won’t be able to flash the MCU unless the battery is charged or the device is directly powered via USB.
-   - Open a new terminal in VS Code and run the following command from the root of the `open-earable-v2` directory to flash the FOTA build. Make sure to set the serial number of your J-Link (right click your J-Link in the `CONNECTED DEVICES` tab of the nRF connect extension and copy the serial number).
-   ```bash
-   # --right for the right ear device, or no flag to retain left/right bonding, --standalone for no pair   
-   # --hw version is optional and can only be used with --left or --right
-   ./tools/flash/flash_fota.sh --snr 123456789 --left --hw 2.0.1    
-   ```
-   - After flashing, the script resets the complete device and starts the application automatically. A reset failure stops the script and returns an error.
-
-   - or without FOTA
+   - Open a new terminal in VS Code and run the following command to flash a build. Pass its build directory with `--build`, e.g. `build_fota` for the FOTA build or `build` without FOTA. Make sure to set the serial number of your J-Link (right click your J-Link in the `CONNECTED DEVICES` tab of the nRF connect extension and copy the serial number).
    ```bash
    # --right for the right ear device, or no flag to retain left/right bonding, --standalone for no pair
    # --hw version is optional and can only be used with --left or --right
-
-   ./tools/flash/flash.sh --snr 123456789 --left    
+   ./tools/flash/flash.sh --snr 123456789 --build build_fota --left --hw 2.0.1
    ```
-     
-   - The FOTA update script is also available for Windows as `./tools/flash/flash_fota.ps1`. To execute it, open PowerShell with administrative privileges.
+   - After flashing, the script resets the complete device and starts the application automatically. A reset failure stops the script and returns an error.
+
+   - For Windows, the FOTA build can be flashed with `./tools/flash/flash_fota.ps1`. To execute it, open PowerShell with administrative privileges.
 
 11. **Recover Board**
    - If the application or network core becomes unresponsive, or you encounter flashing issues, you can recover the board using the recovery script. The `--snr` parameter specifies the serial number of your J-Link debugger.
