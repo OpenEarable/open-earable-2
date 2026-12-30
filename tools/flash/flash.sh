@@ -1,17 +1,20 @@
 #!/bin/bash
 
-# Never erase or continue programming after a failed backup or flash step.
+# Never continue after a failed backup, flash or reset step.
 set -e
 
 # Default parameters
 CLOCKSPEED=8000
 CHIP=NRF53
-BUILD_DIR=./build
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+BUILD_DIR=
 
 # Function to show usage
 show_usage() {
-    echo "Usage: $0 --snr <serial_number> [--left|--right] [--standalone] [--hw x.y.z]"
+    echo "Usage: $0 --snr <serial_number> --build <dir> [--left|--right] [--standalone] [--hw x.y.z]"
     echo "  --snr: Device serial number (required)"
+    echo "  --build, --build-dir: Build directory to flash, e.g. build_fota or build, absolute"
+    echo "           or relative to the repository (required)"
     echo "  --left: Flash left earable configuration"
     echo "  --right: Flash right earable configuration"
     echo "  --standalone: Configure device for standalone mode"
@@ -23,6 +26,7 @@ show_usage() {
 while [[ "$#" -gt 0 ]]; do
     case $1 in
         --snr) SNR="$2"; shift ;;
+        --build|--build-dir) BUILD_DIR="$2"; shift ;;
         --left) LEFT=true ;;
         --right) RIGHT=true ;;
         --standalone) STANDALONE=true ;;
@@ -43,6 +47,16 @@ if ! [[ "$SNR" =~ ^[0-9]+$ ]]; then
     echo "Error: Serial number must be numeric"
     exit 1
 fi
+
+# Check if the build directory is provided
+if [ -z "$BUILD_DIR" ]; then
+    echo "Error: Build directory (--build) is required"
+    show_usage
+fi
+case "$BUILD_DIR" in
+    /*) ;;
+    *) BUILD_DIR="$REPO_ROOT/$BUILD_DIR" ;;
+esac
 
 # Check if --hw is used without --left or --right
 if [ -n "$HW_VERSION" ] && [ -z "$LEFT" ] && [ -z "$RIGHT" ]; then
@@ -78,6 +92,12 @@ if [ -n "$HW_VERSION" ]; then
     HW_VALUE=$(printf "0x%02X%02X%02X00" $HW_MAJOR $HW_MINOR $HW_PATCH)
 fi
 
+# Check if standalone was specified without left/right
+if [ "$STANDALONE" == true ] && [ -z "$LEFT" ] && [ -z "$RIGHT" ]; then
+    echo "Error: --standalone can only be used with --left or --right"
+    show_usage
+fi
+
 NEW_NET_HEX="$BUILD_DIR/merged_openearable_v2_nrf5340_cpunet.hex"
 NEW_APP_HEX="$BUILD_DIR/merged_openearable_v2_nrf5340_cpuapp.hex"
 LEGACY_NET_HEX="$BUILD_DIR/merged_CPUNET.hex"
@@ -95,27 +115,34 @@ else
 fi
 
 if [ ! -f "$NET_HEX" ] || [ ! -f "$APP_HEX" ]; then
-    echo "Error: Missing merged standard image(s)."
+    echo "Error: Missing merged image(s)."
     echo "Expected: $NET_HEX"
     echo "Expected: $APP_HEX"
     echo "Legacy fallback: $LEGACY_NET_HEX"
     echo "Legacy fallback: $LEGACY_APP_HEX"
-    echo "Rebuild the standard configuration with SB_CONFIG_MERGED_HEX_FILES=y."
+    echo "Rebuild with SB_CONFIG_MERGED_HEX_FILES=y."
     exit 1
 fi
 
+echo "Flashing $APP_HEX and $NET_HEX"
+
+# Backup UICR if neither left nor right is specified
 if [ -z "$LEFT" ] && [ -z "$RIGHT" ]; then
-    nrfjprog --readuicr ./tools/flash/uicr_backup.hex -f $CHIP --snr $SNR --clockspeed $CLOCKSPEED
+    nrfjprog --readuicr "$REPO_ROOT/tools/flash/uicr_backup.hex" -f $CHIP --snr $SNR --clockspeed $CLOCKSPEED
 fi
 
+# Flash network core (CPUNET)
 nrfjprog --program "$NET_HEX" --chiperase --verify -f $CHIP --coprocessor CP_NETWORK --snr $SNR --clockspeed $CLOCKSPEED
 
+# Flash application core (CPUAPP)
 nrfjprog --program "$APP_HEX" --chiperase --verify -f $CHIP --coprocessor CP_APPLICATION --snr $SNR --clockspeed $CLOCKSPEED
 
+# Restore UICR if neither left nor right is specified
 if [ -z "$LEFT" ] && [ -z "$RIGHT" ]; then
-    nrfjprog --program ./tools/flash/uicr_backup.hex -f $CHIP --snr $SNR --clockspeed $CLOCKSPEED --verify
+    nrfjprog --program "$REPO_ROOT/tools/flash/uicr_backup.hex" -f $CHIP --snr $SNR --clockspeed $CLOCKSPEED --verify
 fi
 
+# Set left/right configuration
 if [ "$LEFT" == true ]; then
     nrfjprog --memwr 0x00FF80F4 --val 0 -f $CHIP --snr $SNR --clockspeed $CLOCKSPEED
 elif [ "$RIGHT" == true ]; then
@@ -134,4 +161,14 @@ if [ -n "$HW_VERSION" ]; then
     echo "Hardware version set to $HW_VERSION"
 fi
 
-nrfjprog --reset -f $CHIP --snr $SNR --clockspeed $CLOCKSPEED
+# Reset the complete SoC, then issue an application soft reset. The pin reset
+# gives both nRF5340 cores and peripherals a clean start. The following soft
+# reset sets SREQ, which the application treats as an explicit power-on request.
+echo "Resetting device..."
+nrfjprog --pinreset -f $CHIP --snr $SNR --clockspeed $CLOCKSPEED
+# Allow the bootloader and application to finish handling the pin reset before
+# setting the SREQ reset reason used by PowerManager. Resetting during MCUboot
+# can cause that reason to be consumed before the application reads it.
+sleep 5
+nrfjprog --reset -f $CHIP --coprocessor CP_APPLICATION --snr $SNR --clockspeed $CLOCKSPEED
+echo "Device reset; application is starting."
