@@ -45,6 +45,9 @@ endchoice
 # rsource "broadcast_source/Kconfig.defaults"
 # endif # TRANSPORT_BIS && AUDIO_DEV = 2
 
+# Before the unicast defaults: the first default of an option is used.
+rsource "src/bluetooth/bt_stream/broadcast/Kconfig.auracast"
+
 # if (TRANSPORT_CIS && AUDIO_DEV = 1)
 rsource "unicast_server/Kconfig.defaults"
 # endif # TRANSPORT_CIS && AUDIO_DEV = 1

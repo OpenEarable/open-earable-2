@@ -14,6 +14,7 @@
 #include <zephyr/sys/reboot.h>
 
 #include "unicast_server.h"
+#include "broadcast_sink.h"
 #include "zbus_common.h"
 #include "openearable.h"
 //#include "led.h"
@@ -68,6 +69,19 @@ static const char le_audio_auto_off_token[] = "LEAudio";
 
 #define MEDIA_DOUBLE_CLICK_MS 400
 
+/* The members below are only used by the LE Audio thread. */
+
+/* Directions in which a unicast stream is enabled or running */
+static uint8_t unicast_dirs;
+/* Connection that enabled them. Only compared, never dereferenced. */
+static const struct bt_conn *unicast_conn;
+/* Directions a phone has configured at least once */
+static uint8_t unicast_configured_dirs;
+/* Directions whose audio settings were replaced by those of a broadcast */
+static uint8_t unicast_stale_dirs;
+/* The audio system runs for a broadcast */
+static bool broadcast_active;
+
 /* Function for handling all stream state changes */
 static void stream_state_set(enum stream_state stream_state_new)
 {
@@ -76,6 +90,17 @@ static void stream_state_set(enum stream_state stream_state_new)
 
 static void media_play_pause(void)
 {
+#if defined(CONFIG_BT_AUDIO_AURACAST_SINK)
+	const bool broadcast_paused = broadcast_sink_is_held(BROADCAST_SINK_HOLD_USER);
+
+	if (!bt_content_ctlr_media_state_playing() &&
+	    (broadcast_paused || broadcast_sink_is_streaming())) {
+		LOG_INF("%s broadcast", broadcast_paused ? "Resume" : "Pause");
+		broadcast_sink_hold(BROADCAST_SINK_HOLD_USER, !broadcast_paused);
+		return;
+	}
+#endif
+
 	int ret = bt_content_ctlr_media_state_playing() ? bt_content_ctrl_stop(NULL) :
 						       bt_content_ctrl_start(NULL);
 
@@ -196,6 +221,142 @@ static void button_msg_sub_thread(void)
 	}
 }
 
+static void unicast_config_apply(struct bt_conn *conn, enum bt_audio_dir dir)
+{
+	uint32_t bitrate_bps;
+	uint32_t sampling_rate_hz;
+	int ret;
+
+	ret = unicast_server_config_get(conn, dir, &bitrate_bps, &sampling_rate_hz, NULL);
+	if (ret) {
+		LOG_WRN("Failed to get config: %d", ret);
+		return;
+	}
+
+	LOG_DBG("\tSampling rate: %d Hz", sampling_rate_hz);
+	LOG_DBG("\tBitrate (compressed): %d bps", bitrate_bps);
+
+	if (dir == BT_AUDIO_DIR_SINK) {
+		ret = audio_system_config_set(VALUE_NOT_SET, VALUE_NOT_SET, sampling_rate_hz);
+		ERR_CHK(ret);
+	} else if (dir == BT_AUDIO_DIR_SOURCE) {
+		ret = audio_system_config_set(sampling_rate_hz, bitrate_bps, VALUE_NOT_SET);
+		ERR_CHK(ret);
+	}
+}
+
+static void unicast_pres_delay_apply(struct bt_conn *conn)
+{
+	uint32_t pres_delay_us;
+	int ret;
+
+	ret = unicast_server_config_get(conn, BT_AUDIO_DIR_SINK, NULL, NULL, &pres_delay_us);
+	if (ret) {
+		LOG_ERR("Failed to get config: %d", ret);
+		return;
+	}
+
+	ret = audio_datapath_pres_delay_us_set(pres_delay_us);
+	if (ret) {
+		LOG_ERR("Failed to set presentation delay to %d", pres_delay_us);
+		return;
+	}
+
+	LOG_INF("Presentation delay %d us is set by initiator", pres_delay_us);
+}
+
+#if defined(CONFIG_BT_AUDIO_AURACAST_SINK)
+/* Search again for a broadcast that went out of range, unless a call or music
+ * from the phone needs the radio.
+ */
+static void broadcast_recover(void)
+{
+	if (!broadcast_sink_is_held(BROADCAST_SINK_HOLD_UNICAST) &&
+	    broadcast_sink_release_orphan()) {
+		bt_mgmt_broadcast_resync();
+	}
+}
+
+static void broadcast_config_apply(void)
+{
+	uint32_t sampling_rate_hz;
+	uint32_t pres_delay_us;
+	int ret;
+
+	if (broadcast_sink_is_held(BROADCAST_SINK_HOLD_UNICAST)) {
+		return;
+	}
+
+	ret = broadcast_sink_config_get(&sampling_rate_hz, &pres_delay_us);
+	if (ret) {
+		LOG_WRN("Failed to get broadcast config: %d", ret);
+		return;
+	}
+
+	ret = audio_system_config_set(VALUE_NOT_SET, VALUE_NOT_SET, sampling_rate_hz);
+	ERR_CHK(ret);
+	unicast_stale_dirs = BT_AUDIO_DIR_SINK | BT_AUDIO_DIR_SOURCE;
+
+	ret = audio_datapath_pres_delay_us_set(pres_delay_us);
+	if (ret) {
+		LOG_ERR("Failed to set presentation delay to %u", pres_delay_us);
+	}
+}
+
+/* Bluetooth management events that need more time than the listener has. */
+static void broadcast_mgmt_evt_handle(const struct bt_mgmt_msg *msg)
+{
+	uint32_t bis_sync[CONFIG_BT_BAP_BASS_MAX_SUBGROUPS];
+	uint8_t code[BT_ISO_BROADCAST_CODE_SIZE];
+	bool requested = false;
+	int ret;
+
+	switch (msg->event) {
+	case BT_MGMT_PA_SYNCED:
+		/* Selecting a broadcast on the phone overrides an earlier pause. */
+		broadcast_sink_hold(BROADCAST_SINK_HOLD_USER, false);
+		bt_mgmt_broadcast_bis_sync_get(bis_sync);
+		ret = broadcast_sink_pa_sync_set(msg->pa_sync, msg->broadcast_id, bis_sync);
+		if (ret) {
+			LOG_ERR("Failed to use broadcast 0x%06x: %d", msg->broadcast_id, ret);
+		}
+		break;
+
+	case BT_MGMT_PA_SYNC_LOST:
+		broadcast_sink_pa_sync_lost(msg->pa_sync);
+		broadcast_recover();
+		break;
+
+	case BT_MGMT_BROADCAST_BIS_SYNC_REQ:
+		bt_mgmt_broadcast_bis_sync_get(bis_sync);
+		for (size_t i = 0; i < ARRAY_SIZE(bis_sync); i++) {
+			requested |= bis_sync[i] != 0U;
+		}
+		if (requested) {
+			broadcast_sink_hold(BROADCAST_SINK_HOLD_USER, false);
+		}
+		broadcast_sink_bis_request(bis_sync);
+		break;
+
+	case BT_MGMT_BROADCAST_CODE_RECEIVED:
+		bt_mgmt_broadcast_code_get(code);
+		broadcast_sink_broadcast_code_set(code, msg->broadcast_id);
+		break;
+
+	case BT_MGMT_BROADCAST_SINK_DISABLE:
+		ret = broadcast_sink_disable();
+		if (ret) {
+			LOG_ERR("Failed to disable broadcast sink: %d", ret);
+		}
+		broadcast_sink_hold(BROADCAST_SINK_HOLD_USER, false);
+		break;
+
+	default:
+		break;
+	}
+}
+#endif /* CONFIG_BT_AUDIO_AURACAST_SINK */
+
 /**
  * @brief	Handle Bluetooth LE audio events.
  */
@@ -204,21 +365,66 @@ static void le_audio_msg_sub_thread(void)
 	int ret;
 	uint8_t active_audio_dirs = 0;
 	bool audio_prepared = false;
-	uint32_t pres_delay_us;
-	uint32_t bitrate_bps;
-	uint32_t sampling_rate_hz;
 	const struct zbus_channel *chan;
 
 	while (1) {
-		struct le_audio_msg msg;
+		union {
+			struct le_audio_msg le_audio;
+			struct bt_mgmt_msg bt_mgmt;
+		} evt;
 
-		ret = zbus_sub_wait_msg(&le_audio_evt_sub, &chan, &msg, K_FOREVER);
+		ret = zbus_sub_wait_msg(&le_audio_evt_sub, &chan, &evt, K_FOREVER);
 		ERR_CHK(ret);
+
+#if defined(CONFIG_BT_AUDIO_AURACAST_SINK)
+		if (chan == &bt_mgmt_chan) {
+			broadcast_mgmt_evt_handle(&evt.bt_mgmt);
+			/* A connection that drops before its stream has started gives
+			 * no stop event, which would block the broadcast for good.
+			 */
+			if (evt.bt_mgmt.event == BT_MGMT_DISCONNECTED && unicast_dirs != 0 &&
+			    evt.bt_mgmt.conn == unicast_conn) {
+				unicast_dirs = 0;
+				if (audio_prepared && strm_state == STATE_PAUSED) {
+					audio_prepared = false;
+					audio_system_stop();
+				}
+				broadcast_sink_hold(BROADCAST_SINK_HOLD_UNICAST, false);
+				broadcast_recover();
+			}
+			continue;
+		}
+#endif
+
+		const struct le_audio_msg msg = evt.le_audio;
 
 		LOG_DBG("Received event = %d, current state = %d", msg.event, strm_state);
 
 		switch (msg.event) {
 		case LE_AUDIO_EVT_ENABLING:
+			unicast_dirs |= msg.dir;
+			unicast_conn = msg.conn;
+			broadcast_sink_hold(BROADCAST_SINK_HOLD_UNICAST, true);
+			if (broadcast_active) {
+				/* Do not wait for the stop event of the broadcast: it
+				 * must not end the unicast stream that starts now.
+				 */
+				broadcast_active = false;
+				active_audio_dirs = 0;
+				stream_state_set(STATE_PAUSED);
+				audio_system_stop();
+			}
+			if (unicast_stale_dirs) {
+				unicast_stale_dirs = 0;
+				if (unicast_configured_dirs & BT_AUDIO_DIR_SINK) {
+					unicast_config_apply(msg.conn, BT_AUDIO_DIR_SINK);
+					unicast_pres_delay_apply(msg.conn);
+				}
+				if (unicast_configured_dirs & BT_AUDIO_DIR_SOURCE) {
+					unicast_config_apply(msg.conn, BT_AUDIO_DIR_SOURCE);
+				}
+			}
+
 			/* The codec needs longer to start than the central needs to
 			 * set up the stream: begin now, or the first frames meet an
 			 * audio system that is not running yet.
@@ -237,6 +443,15 @@ static void le_audio_msg_sub_thread(void)
 			break;
 
 		case LE_AUDIO_EVT_STREAMING:
+#if defined(CONFIG_BT_AUDIO_AURACAST_SINK)
+			if (msg.broadcast) {
+				/* Stopped again before this event was handled */
+				if (unicast_dirs != 0 || !broadcast_sink_is_streaming()) {
+					break;
+				}
+				broadcast_active = true;
+			}
+#endif
 			active_audio_dirs |= msg.dir;
 			auto_off_prohibit(le_audio_auto_off_token);
 			LOG_DBG("LE audio evt streaming");
@@ -269,6 +484,22 @@ static void le_audio_msg_sub_thread(void)
 			break;
 
 		case LE_AUDIO_EVT_NOT_STREAMING:
+#if defined(CONFIG_BT_AUDIO_AURACAST_SINK)
+			if (msg.broadcast) {
+				broadcast_recover();
+			} else {
+				unicast_dirs &= ~msg.dir;
+				if (unicast_dirs == 0) {
+					broadcast_sink_hold(BROADCAST_SINK_HOLD_UNICAST, false);
+					broadcast_recover();
+				}
+			}
+			/* Only the owner of the audio system may stop it. */
+			if (msg.broadcast != broadcast_active) {
+				break;
+			}
+			broadcast_active = false;
+#endif
 			/* A stopped microphone must not release the playback veto. */
 			active_audio_dirs &= ~msg.dir;
 			if (active_audio_dirs == 0) {
@@ -302,24 +533,16 @@ static void le_audio_msg_sub_thread(void)
 		case LE_AUDIO_EVT_CONFIG_RECEIVED:
 			LOG_DBG("LE audio config received");
 
-			ret = unicast_server_config_get(msg.conn, msg.dir, &bitrate_bps,
-							&sampling_rate_hz, NULL);
-			if (ret) {
-				LOG_WRN("Failed to get config: %d", ret);
+#if defined(CONFIG_BT_AUDIO_AURACAST_SINK)
+			if (msg.broadcast) {
+				broadcast_config_apply();
 				break;
 			}
-
-			LOG_DBG("\tSampling rate: %d Hz", sampling_rate_hz);
-			LOG_DBG("\tBitrate (compressed): %d bps", bitrate_bps);
-
-			if (msg.dir == BT_AUDIO_DIR_SINK) {
-				ret = audio_system_config_set(VALUE_NOT_SET, VALUE_NOT_SET,
-							      sampling_rate_hz);
-				ERR_CHK(ret);
-			} else if (msg.dir == BT_AUDIO_DIR_SOURCE) {
-				ret = audio_system_config_set(sampling_rate_hz, bitrate_bps,
-							      VALUE_NOT_SET);
-				ERR_CHK(ret);
+#endif
+			unicast_configured_dirs |= msg.dir;
+			/* A broadcast may be playing: apply this when enabling. */
+			if (!unicast_stale_dirs) {
+				unicast_config_apply(msg.conn, msg.dir);
 			}
 
 			break;
@@ -327,20 +550,9 @@ static void le_audio_msg_sub_thread(void)
 		case LE_AUDIO_EVT_PRES_DELAY_SET:
 			LOG_DBG("Set presentation delay");
 
-			ret = unicast_server_config_get(msg.conn, BT_AUDIO_DIR_SINK, NULL, NULL,
-							&pres_delay_us);
-			if (ret) {
-				LOG_ERR("Failed to get config: %d", ret);
-				break;
+			if (!unicast_stale_dirs) {
+				unicast_pres_delay_apply(msg.conn);
 			}
-
-			ret = audio_datapath_pres_delay_us_set(pres_delay_us);
-			if (ret) {
-				LOG_ERR("Failed to set presentation delay to %d", pres_delay_us);
-				break;
-			}
-
-			LOG_INF("Presentation delay %d us is set by initiator", pres_delay_us);
 
 			break;
 
@@ -451,6 +663,14 @@ static void bt_mgmt_evt_handler(const struct zbus_channel *chan)
 		/* Pairing state is handled by the OpenEarable application layer. */
 		break;
 
+	case BT_MGMT_PA_SYNCED:
+	case BT_MGMT_PA_SYNC_LOST:
+	case BT_MGMT_BROADCAST_BIS_SYNC_REQ:
+	case BT_MGMT_BROADCAST_CODE_RECEIVED:
+	case BT_MGMT_BROADCAST_SINK_DISABLE:
+		/* Handled by the LE Audio thread. */
+		break;
+
 	default:
 		LOG_WRN("Unexpected/unhandled bt_mgmt event: %d", msg->event);
 
@@ -489,6 +709,14 @@ static int zbus_link_producers_observers(void)
 	if (ret) {
 		LOG_ERR("Failed to add bt_mgmt sub");
 		return ret;
+	}
+
+	if (IS_ENABLED(CONFIG_BT_AUDIO_AURACAST_SINK)) {
+		ret = zbus_chan_add_obs(&bt_mgmt_chan, &le_audio_evt_sub, ZBUS_ADD_OBS_TIMEOUT_MS);
+		if (ret) {
+			LOG_ERR("Failed to add broadcast sub");
+			return ret;
+		}
 	}
 
 	ret = zbus_chan_add_obs(&volume_chan, &volume_evt_sub, ZBUS_ADD_OBS_TIMEOUT_MS);
@@ -561,6 +789,18 @@ static int ext_adv_populate(struct bt_data *ext_adv_buf, size_t ext_adv_buf_size
 	}
 
 	ext_adv_buf_cnt += ret;
+
+#if defined(CONFIG_BT_AUDIO_AURACAST_SINK)
+	/* Last, because peer discovery relies on the order of the elements above. */
+	ret = broadcast_sink_adv_populate(&ext_adv_buf[ext_adv_buf_cnt],
+					  ext_adv_buf_size - ext_adv_buf_cnt);
+	if (ret < 0) {
+		LOG_ERR("Failed to add adv data from broadcast sink: %d", ret);
+		return ret;
+	}
+
+	ext_adv_buf_cnt += ret;
+#endif
 
 	/* Add the number of UUIDs */
 	ext_adv_buf[0].data_len = uuid_buf.len;
@@ -817,6 +1057,17 @@ int streamctrl_start() //streamctrl_start
 	 */
 	ret = device_control_service_register();
 	ERR_CHK_MSG(ret, "Failed to register device control service");
+
+#if defined(CONFIG_BT_AUDIO_AURACAST_SINK)
+	ret = broadcast_sink_enable(le_audio_rx_data_handler, location);
+	ERR_CHK_MSG(ret, "Failed to enable broadcast sink");
+
+	/* Adds a service. It comes last so that all handles known to paired
+	 * phones, including those of device control, stay the same.
+	 */
+	ret = bt_mgmt_scan_delegator_init();
+	ERR_CHK_MSG(ret, "Failed to register scan delegator");
+#endif
 
 	ret = ext_adv_populate(ext_adv_buf, ARRAY_SIZE(ext_adv_buf), &ext_adv_buf_cnt);
 	ERR_CHK(ret);

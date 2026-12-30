@@ -17,9 +17,11 @@
 
 5. [Connection States](#connection-states)
    
-6. [SD Card](#sd-card)
+6. [Auracast](#auracast)
 
-7. [Citing](#citing)
+7. [SD Card](#sd-card)
+
+8. [Citing](#citing)
 
 
 ## Setup
@@ -276,6 +278,16 @@ Battery states will overwrite LED connection states. All LED states can be manua
 | 🔵 Blue – Blinking Slow             | Bonded, **waiting for connection**                                          |
 | 🟢 Green – Blinking Slow            | **Connected**                                                               |
 | 🟣 Purple – Blinking Slow           | **SD card recording**                                                       |
+
+## Auracast
+The firmware is a unicast headset and an Auracast (broadcast) receiver at the same time. A phone that supports Auracast, for example with Android 16, selects the broadcast for the connected earphones. The earphones do not search for broadcasts on their own.
+
+- Phone audio has priority: calls and media interrupt the broadcast, which continues afterwards.
+- The play/pause button pauses and resumes the broadcast while no phone media is playing.
+- Each earphone plays its own channel, or mono if the broadcast has no separate channels. Supported are LC3 streams with 16, 24 or 48 kHz and 10 ms frames, encrypted or open.
+- If a phone was paired with an older firmware and does not offer the earphones for a broadcast, remove the pairing and pair again.
+
+Set `CONFIG_BT_AUDIO_AURACAST_SINK=n` to build a unicast headset only.
 
 ## SD Card
 Because ZephyrOS does not allow remounting of SD cards, it is **very important that the device is turned of before inserting or removing the SD card**.

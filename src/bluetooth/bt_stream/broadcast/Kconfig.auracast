@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: Apache-2.0
+
+config BT_AUDIO_AURACAST_SINK
+	bool "Auracast reception next to the unicast headset"
+	depends on TRANSPORT_CIS && AUDIO_DEV = 1
+	default y
+	help
+	  Receive a broadcast (BIS) that a phone selects through the Broadcast
+	  Audio Scan Service, in the same firmware that also is a unicast (CIS)
+	  headset. Only one of the two is audible: unicast audio interrupts the
+	  broadcast, which continues when the unicast stream ends.
+
+if BT_AUDIO_AURACAST_SINK
+
+config BT_BAP_BROADCAST_SINK
+	default y
+
+config BT_BAP_SCAN_DELEGATOR
+	default y
+
+config BT_ISO_SYNC_RECEIVER
+	default y
+
+config BT_PER_ADV_SYNC
+	default y
+
+config BT_PER_ADV_SYNC_TRANSFER_RECEIVER
+	default y
+
+# Sink and source CIS stay configured while a BIS is received
+config BT_ISO_MAX_CHAN
+	default 3
+
+config BT_ASCS_MAX_ACTIVE_ASES
+	default 2
+
+# Phones reject the earphone as receiver of a broadcast with more subgroups
+config BT_BAP_BASS_MAX_SUBGROUPS
+	default 4
+
+# Program info and language of public broadcasts
+config BT_AUDIO_CODEC_CFG_MAX_METADATA_SIZE
+	default 80
+
+module = BROADCAST_SINK
+module-str = broadcast_sink
+source "subsys/logging/Kconfig.template.log_config"
+
+endif # BT_AUDIO_AURACAST_SINK

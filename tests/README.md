@@ -116,6 +116,10 @@ aligned during LE Audio playback: clock phase across the 32-bit timestamp wrap,
 rejection of late interrupts and single timestamp glitches, and a presentation
 delay that is independent of when the controller delivers a frame.
 
+The `bis_select` suite verifies which stream of an Auracast broadcast each earphone
+plays, that only streams requested by the phone are used, and that both earphones
+derive the same supported presentation delay.
+
 The `battery_profile` suite verifies legacy/Grepow profile selection, the 4.2 V
 fallback for every other probe result, voltage/temperature charging boundaries,
 and legacy temperature derating.
