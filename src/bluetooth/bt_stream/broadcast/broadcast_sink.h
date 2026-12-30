@@ -9,99 +9,94 @@
  * @{
  * @defgroup broadcast_sink Functions for broadcast sink functionality.
  * @{
- * @brief Helper functions to manage broadcast sink functionality.
+ * @brief Auracast (BIS) reception next to the unicast server.
+ *
+ * The unicast server owns PACS, CAS and CSIS; this module only adds the
+ * broadcast stream. Reception starts by itself whenever a source is synced, a
+ * BIS is requested and no hold is set, because the controller reports the BIG
+ * again at every periodic advertising event.
  */
 
 #ifndef _BROADCAST_SINK_H_
 #define _BROADCAST_SINK_H_
 
-#include "bt_le_audio_tx.h"
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <zephyr/bluetooth/bluetooth.h>
 
-/**
- * @brief	Put the UUIDs from this module into the buffer.
- *
- * @note	This partial data is used to build a complete extended advertising packet.
- *
- * @param[out]	uuid_buf	Buffer being populated with UUIDs.
- *
- * @return	0 for success, error otherwise.
- */
-int broadcast_sink_uuid_populate(struct net_buf_simple *uuid_buf);
+#include "le_audio.h"
 
-/**
- * @brief	Put the advertising data from this module into the buffer.
- *
- * @note	This partial data is used to build a complete extended advertising packet.
- *
- * @param[out]	adv_buf		Buffer being populated with ext adv elements.
- * @param[in]	adv_buf_vacant	Number of vacant elements in @p adv_buf.
- *
- * @return	Negative values for errors or number of elements added to @p adv_buf.
- */
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/** Reasons to keep broadcast audio off without forgetting the source. */
+enum broadcast_sink_hold {
+	/** A phone uses the audio path for a unicast stream. */
+	BROADCAST_SINK_HOLD_UNICAST = 0,
+	/** The user paused the broadcast on the earphone. */
+	BROADCAST_SINK_HOLD_USER,
+};
+
+#if defined(CONFIG_BT_AUDIO_AURACAST_SINK)
+
+/** Add the Broadcast Audio Scan Service data; returns the number of elements or an error. */
 int broadcast_sink_adv_populate(struct bt_data *adv_buf, uint8_t adv_buf_vacant);
 
-/**
- * @brief	Get configuration for the audio stream.
- *
- * @param[out]	bitrate		Pointer to the bitrate used; can be NULL.
- * @param[out]	sampling_rate	Pointer to the sampling rate used; can be NULL.
- * @param[out]	pres_delay	Pointer to the presentation delay used; can be NULL.
- *
- * @retval	0		Operation successful.
- * @retval	-ENXIO		The feature is disabled.
- */
-int broadcast_sink_config_get(uint32_t *bitrate, uint32_t *sampling_rate, uint32_t *pres_delay);
+/** Get sampling rate and presentation delay of the selected broadcast. */
+int broadcast_sink_config_get(uint32_t *sampling_rate_hz, uint32_t *pres_delay_us);
 
-/**
- * @brief	Set periodic advertising sync.
- *
- * @param[in]	pa_sync		Pointer to the periodic advertising sync.
- * @param[in]	broadcast_id	Broadcast ID of the periodic advertising.
- *
- * @return	0 for success, error otherwise.
- */
-int broadcast_sink_pa_sync_set(struct bt_le_per_adv_sync *pa_sync, uint32_t broadcast_id);
+/** Use a new periodic advertising sync. Replaces the current source. */
+int broadcast_sink_pa_sync_set(struct bt_le_per_adv_sync *pa_sync, uint32_t broadcast_id,
+			       const uint32_t *bis_sync);
 
-/**
- * @brief	Set the broadcast code for the Bluetooth LE Audio broadcast sink.
- *		The broadcast code length is defined in BT_ISO_BROADCAST_CODE_SIZE,
- *		which is 16 bytes.
- *
- * @param[in]	broadcast_code	Pointer to the broadcast code.
- *
- * @return	0 for success, error otherwise.
- */
-int broadcast_sink_broadcast_code_set(uint8_t *broadcast_code);
+/** Forget a periodic advertising sync that was lost. Running audio continues. */
+void broadcast_sink_pa_sync_lost(const struct bt_le_per_adv_sync *pa_sync);
 
-/**
- * @brief	Start the Bluetooth LE Audio broadcast sink.
- *
- * @return	0 for success, error otherwise.
- */
-int broadcast_sink_start(void);
+/** Release a source without periodic sync and audio. Returns true if there was one. */
+bool broadcast_sink_release_orphan(void);
 
-/**
- * @brief	Stop the Bluetooth LE Audio broadcast sink.
- *
- * @return	0 for success, error otherwise.
- */
-int broadcast_sink_stop(void);
+/** Apply the BIS_Sync fields, one per subgroup, written by the assistant. */
+void broadcast_sink_bis_request(const uint32_t *bis_sync);
 
-/**
- * @brief	Disable the LE Audio broadcast (BIS) sink.
- *
- * @return	0 for success, error otherwise.
- */
+/** Store the code of an encrypted broadcast. */
+void broadcast_sink_broadcast_code_set(const uint8_t *broadcast_code, uint32_t broadcast_id);
+
+/** Set or clear a hold. Setting one stops running broadcast audio before returning. */
+void broadcast_sink_hold(enum broadcast_sink_hold reason, bool active);
+bool broadcast_sink_is_held(enum broadcast_sink_hold reason);
+
+/** Stop audio and drop the source. */
 int broadcast_sink_disable(void);
 
-/**
- * @brief	Enable the LE Audio broadcast (BIS) sink.
- *
- * @param[in]	recv_cb		Callback for receiving Bluetooth LE Audio data.
- *
- * @return	0 for success, error otherwise.
- */
-int broadcast_sink_enable(le_audio_receive_cb recv_cb);
+bool broadcast_sink_is_streaming(void);
+
+/** Location of the one stream that is played. */
+enum bt_audio_location broadcast_sink_location_get(void);
+
+/** Initialize after unicast_server_enable(). */
+int broadcast_sink_enable(le_audio_receive_cb recv_cb, enum bt_audio_location location);
+
+#else
+
+static inline bool broadcast_sink_is_held(enum broadcast_sink_hold reason)
+{
+	(void)reason;
+	return false;
+}
+
+static inline void broadcast_sink_hold(enum broadcast_sink_hold reason, bool active)
+{
+	(void)reason;
+	(void)active;
+}
+
+#endif /* CONFIG_BT_AUDIO_AURACAST_SINK */
+
+#ifdef __cplusplus
+}
+#endif
 
 /**
  * @}

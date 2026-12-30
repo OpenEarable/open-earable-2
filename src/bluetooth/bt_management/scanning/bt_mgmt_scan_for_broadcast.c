@@ -4,474 +4,461 @@
  * SPDX-License-Identifier: LicenseRef-Nordic-5-Clause
  */
 
- #include "bt_mgmt_scan_for_broadcast_internal.h"
+#include "bt_mgmt_scan_for_broadcast_internal.h"
 
- #include <zephyr/zbus/zbus.h>
- #include <zephyr/bluetooth/bluetooth.h>
- #include <zephyr/bluetooth/gap.h>
- #include <zephyr/bluetooth/uuid.h>
- #include <zephyr/bluetooth/audio/audio.h>
- #include <zephyr/bluetooth/audio/bap.h>
- #include <zephyr/sys/byteorder.h>
- #include <hci_core.h>
- 
- #include "bt_mgmt.h"
- #include "macros_common.h"
- #include "zbus_common.h"
- 
- #include <zephyr/logging/log.h>
- LOG_MODULE_DECLARE(bt_mgmt_scan);
- 
- /* Any value above 0xFFFFFF is invalid, so one can use 0xFFFFFFFF to denote
-  * an invalid broadcast ID.
-  */
- #define INVALID_BROADCAST_ID		  0xFFFFFFFF
- #define PA_SYNC_SKIP			  2
- /* Similar to retries for connections */
- #define PA_SYNC_INTERVAL_TO_TIMEOUT_RATIO 20
- #define BIS_SYNC_STATE_NOT_SYNCED	  0
- 
- ZBUS_CHAN_DECLARE(bt_mgmt_chan);
- 
- struct bt_le_scan_cb scan_callback;
- static bool scan_cb_registered;
- static bool scan_dlg_cb_registered;
- static bool sync_cb_registered;
- static char const *srch_name;
- static uint32_t srch_brdcast_id = BRDCAST_ID_NOT_USED;
- static struct bt_le_per_adv_sync *pa_sync;
- static const struct bt_bap_scan_delegator_recv_state *req_recv_state;
- static uint8_t bt_mgmt_broadcast_code[BT_ISO_BROADCAST_CODE_SIZE];
- 
- struct broadcast_source {
-	 char name[BLE_SEARCH_NAME_MAX_LEN];
-	 uint32_t id;
- };
- 
- static struct broadcast_source brcast_src_info;
- 
- static void scan_restart_worker(struct k_work *work)
- {
-	 int ret;
- 
-	 ret = bt_le_scan_stop();
-	 if (ret && ret != -EALREADY) {
-		 LOG_WRN("Stop scan failed: %d", ret);
-	 }
- 
-	 /* Delete pending PA sync before restarting scan */
-	 ret = bt_mgmt_pa_sync_delete(pa_sync);
-	 if (ret) {
-		 LOG_WRN("Failed to delete pending PA sync: %d", ret);
-	 }
- 
-	 ret = bt_mgmt_scan_start(0, 0, BT_MGMT_SCAN_TYPE_BROADCAST, NULL, BRDCAST_ID_NOT_USED);
-	 if (ret) {
-		 LOG_WRN("Failed to restart scanning for broadcast: %d", ret);
-	 }
- }
- 
- K_WORK_DEFINE(scan_restart_work, scan_restart_worker);
- 
- static void pa_sync_timeout(struct k_timer *timer)
- {
-	 LOG_WRN("PA sync create timed out, restarting scanning");
- 
-	 k_work_submit(&scan_restart_work);
- }
- 
- K_TIMER_DEFINE(pa_sync_timer, pa_sync_timeout, NULL);
- 
- static uint16_t interval_to_sync_timeout(uint16_t interval)
- {
-	 uint32_t interval_ms;
-	 uint32_t timeout;
- 
-	 /* Add retries and convert to unit in 10's of ms */
-	 interval_ms = BT_GAP_PER_ADV_INTERVAL_TO_MS(interval);
-	 timeout = (interval_ms * PA_SYNC_INTERVAL_TO_TIMEOUT_RATIO) / 10;
- 
-	 /* Enforce restraints */
-	 timeout = CLAMP(timeout, BT_GAP_PER_ADV_MIN_TIMEOUT, BT_GAP_PER_ADV_MAX_TIMEOUT);
- 
-	 return (uint16_t)timeout;
- }
- 
- static void periodic_adv_sync(const struct bt_le_scan_recv_info *info,
-				   struct broadcast_source source)
- {
-	 int ret;
-	 struct bt_le_per_adv_sync_param param;
- 
-	 bt_le_scan_cb_unregister(&scan_callback);
-	 scan_cb_registered = false;
- 
-	 bt_addr_le_copy(&param.addr, info->addr);
-	 param.options = 0;
-	 param.sid = info->sid;
-	 param.skip = PA_SYNC_SKIP;
-	 param.timeout = interval_to_sync_timeout(info->interval);
- 
-	 /* Set timeout to same value as PA sync timeout in ms */
-	 k_timer_start(&pa_sync_timer, K_MSEC(param.timeout * 10), K_NO_WAIT);
- 
-	 ret = bt_le_per_adv_sync_create(&param, &pa_sync);
-	 if (ret) {
-		 LOG_ERR("Could not sync to PA: %d", ret);
-		 ret = bt_mgmt_pa_sync_delete(pa_sync);
-		 if (ret) {
-			 LOG_ERR("Could not delete PA sync: %d", ret);
-		 }
-		 return;
-	 }
-	 brcast_src_info = source;
- }
- 
- /**
-  * @brief	Check and parse advertising data for broadcast name and ID.
-  *
-  * @param[in]	data		Advertising data to check and parse.
-  * @param[out]	user_data	Will contain pointer to broadcast_source struct to be populated.
-  *
-  * @retval	true	Continue to parse LTVs.
-  * @retval	false	Stop parsing LTVs.
-  */
- static bool scan_check_broadcast_source(struct bt_data *data, void *user_data)
- {
-	 struct broadcast_source *source = (struct broadcast_source *)user_data;
-	 struct bt_uuid_16 adv_uuid;
- 
-	 if (data->type == BT_DATA_BROADCAST_NAME && data->data_len) {
-		 /* Ensure that broadcast name is at least one character shorter than the value of
-		  * BLE_SEARCH_NAME_MAX_LEN
-		  */
-		 if (data->data_len < BLE_SEARCH_NAME_MAX_LEN) {
-			 memcpy(source->name, data->data, data->data_len);
-			 source->name[data->data_len] = '\0';
-		 }
- 
-		 return true;
-	 }
- 
-	 if (data->type != BT_DATA_SVC_DATA16) {
-		 return true;
-	 }
- 
-	 if (data->data_len < BT_UUID_SIZE_16 + BT_AUDIO_BROADCAST_ID_SIZE) {
-		 return true;
-	 }
- 
-	 if (!bt_uuid_create(&adv_uuid.uuid, data->data, BT_UUID_SIZE_16)) {
-		 return false;
-	 }
- 
-	 if (bt_uuid_cmp(&adv_uuid.uuid, BT_UUID_BROADCAST_AUDIO)) {
-		 return true;
-	 }
- 
-	 source->id = sys_get_le24(data->data + BT_UUID_SIZE_16);
- 
-	 return true;
- }
- 
- /**
-  * @brief	Callback handler for scan receive when scanning for broadcasters.
-  *
-  * @param[in]	info	Advertiser packet and scan response information.
-  * @param[in]	ad	Received advertising data.
-  */
- static void scan_recv_cb(const struct bt_le_scan_recv_info *info, struct net_buf_simple *ad)
- {
-	 struct broadcast_source source = {.id = INVALID_BROADCAST_ID};
-	 static bool id_change_printed;
- 
-	 /* We are only interested in non-connectable periodic advertisers */
-	 if ((info->adv_props & BT_GAP_ADV_PROP_CONNECTABLE) || info->interval == 0) {
-		 return;
-	 }
- 
-	 bt_data_parse(ad, scan_check_broadcast_source, (void *)&source);
- 
-	 if (source.id == INVALID_BROADCAST_ID) {
-		 return;
-	 }
- 
-	 if (srch_brdcast_id < BRDCAST_ID_NOT_USED) {
-		 /* Valid srch_brdcast_id supplied */
-		 if (source.id != srch_brdcast_id) {
-			 /* Broadcaster does not match src_brdcast_id */
-			 if (!id_change_printed &&
-				 strncmp(source.name, srch_name, BLE_SEARCH_NAME_MAX_LEN) == 0) {
-				 LOG_INF("%s found with ID: 0x%06x\r\n"
-					 "Looking for ID: 0x%06x. Broadcaster may have changed ID",
-					 source.name, source.id, srch_brdcast_id);
-				 id_change_printed = true;
-			 }
-			 return;
-		 }
- 
-	 } else if (strncmp(source.name, srch_name, BLE_SEARCH_NAME_MAX_LEN) != 0) {
-		 /* Broadcaster does not match src_name */
-		 return;
-	 }
- 
-	 LOG_DBG("Broadcast source %s found, id: 0x%06x", source.name, source.id);
-	 id_change_printed = false;
-	 periodic_adv_sync(info, source);
- }
- 
- static void pa_synced_cb(struct bt_le_per_adv_sync *sync,
-			  struct bt_le_per_adv_sync_synced_info *info)
- {
-	 int ret;
-	 struct bt_mgmt_msg msg;
- 
-	 char addr_str[BT_ADDR_LE_STR_LEN];
-	 (void)bt_addr_le_to_str(&sync->addr, addr_str, BT_ADDR_LE_STR_LEN);
-	 LOG_INF("PA synced to name: %s, id: 0x%06x, addr: %s", brcast_src_info.name,
-		 brcast_src_info.id, addr_str);
- 
-	 k_timer_stop(&pa_sync_timer);
- 
-	 ret = bt_le_scan_stop();
-	 if (ret && ret != -EALREADY) {
-		 LOG_WRN("Stop scan failed: %d", ret);
-	 }
- 
-	 msg.event = BT_MGMT_PA_SYNCED;
-	 msg.pa_sync = sync;
-	 msg.broadcast_id = brcast_src_info.id;
- 
-	 ret = zbus_chan_pub(&bt_mgmt_chan, &msg, K_NO_WAIT);
-	 ERR_CHK(ret);
- }
- 
- static void pa_sync_terminated_cb(struct bt_le_per_adv_sync *sync,
-				   const struct bt_le_per_adv_sync_term_info *info)
- {
-	 int ret;
-	 struct bt_mgmt_msg msg;
- 
-	 LOG_DBG("Periodic advertising sync lost");
- 
-	 msg.event = BT_MGMT_PA_SYNC_LOST;
-	 msg.pa_sync = sync;
-	 msg.pa_sync_term_reason = info->reason;
- 
-	 ret = zbus_chan_pub(&bt_mgmt_chan, &msg, K_NO_WAIT);
-	 ERR_CHK(ret);
- }
- 
- static struct bt_le_per_adv_sync_cb sync_callbacks = {
-	 .synced = pa_synced_cb,
-	 .term = pa_sync_terminated_cb,
- };
- 
- static void pa_timer_handler(struct k_work *work)
- {
-	 int ret;
- 
-	 if (req_recv_state != NULL) {
-		 enum bt_bap_pa_state pa_state;
- 
-		 if (req_recv_state->pa_sync_state == BT_BAP_PA_STATE_INFO_REQ) {
-			 pa_state = BT_BAP_PA_STATE_NO_PAST;
-		 } else {
-			 pa_state = BT_BAP_PA_STATE_FAILED;
-		 }
- 
-		 ret = bt_bap_scan_delegator_set_pa_state(req_recv_state->src_id, pa_state);
-		 if (ret) {
-			 LOG_ERR("set PA state to %d failed, err = %d", pa_state, ret);
-		 }
-	 }
- }
- 
- static K_WORK_DELAYABLE_DEFINE(pa_timer, pa_timer_handler);
- 
- /**
-  * @brief	Subscribe to periodic advertising sync transfer (PAST).
-  *
-  * @param[in]	conn		Pointer to the connection object.
-  * @param[in]	pa_interval	Periodic advertising interval.
-  * @return	0 if success, error otherwise.
-  */
- static int pa_sync_past(struct bt_conn *conn, uint16_t pa_interval)
- {
-	 int ret;
-	 struct bt_le_per_adv_sync_transfer_param param = {0};
- 
-	 param.skip = PA_SYNC_SKIP;
-	 param.timeout = interval_to_sync_timeout(pa_interval);
- 
-	 ret = bt_le_per_adv_sync_transfer_subscribe(conn, &param);
-	 if (ret) {
-		 LOG_WRN("Could not do PAST subscribe: %d", ret);
-		 return ret;
-	 }
- 
-	 LOG_DBG("Syncing with PAST: %d", ret);
- 
-	 /* param.timeout is scaled in 10ms, so we need to *10 when we put it into K_MSEC() */
-	 (void)k_work_reschedule(&pa_timer, K_MSEC(param.timeout * 10));
- 
-	 return 0;
- }
- 
- static int pa_sync_req_cb(struct bt_conn *conn,
+#include <string.h>
+#include <zephyr/kernel.h>
+#include <zephyr/zbus/zbus.h>
+#include <zephyr/bluetooth/bluetooth.h>
+#include <zephyr/bluetooth/gap.h>
+#include <zephyr/bluetooth/hci.h>
+#include <zephyr/bluetooth/uuid.h>
+#include <zephyr/bluetooth/audio/audio.h>
+#include <zephyr/bluetooth/audio/bap.h>
+#include <zephyr/sys/byteorder.h>
+
+#include "bt_mgmt.h"
+#include "macros_common.h"
+#include "zbus_common.h"
+
+#include <zephyr/logging/log.h>
+LOG_MODULE_DECLARE(bt_mgmt_scan);
+
+#define PA_SYNC_SKIP			  2
+/* Similar to retries for connections */
+#define PA_SYNC_INTERVAL_TO_TIMEOUT_RATIO 20
+/* Used if the assistant does not know the interval, in units of 10 ms */
+#define PA_SYNC_TIMEOUT_DEFAULT		  1000
+#define PAST_WAIT			  K_SECONDS(10)
+#define SCAN_WAIT			  K_SECONDS(30)
+/* Half duty cycle leaves air time for the phone connection, units of 0.625 ms */
+#define SCAN_INTERVAL			  96
+#define SCAN_WINDOW			  48
+
+ZBUS_CHAN_DECLARE(bt_mgmt_chan);
+
+enum sync_phase {
+	SYNC_IDLE,
+	/* Waiting for the phone to transfer its periodic advertising sync */
+	SYNC_PAST,
+	/* Looking for the broadcaster ourselves */
+	SYNC_SCAN,
+	/* Broadcaster found, waiting for the first periodic advertisement */
+	SYNC_CREATE,
+};
+
+/* Bluetooth RX callbacks, the LE Audio thread and the timeout work meet here. */
+static K_MUTEX_DEFINE(sync_lock);
+
+static enum sync_phase phase;
+static struct bt_le_per_adv_sync *pending_sync;
+/* Handed over to the broadcast sink */
+static struct bt_le_per_adv_sync *active_sync;
+
+/* The source an assistant selected. Kept while it is out of range. */
+static struct {
+	bool valid;
+	uint8_t src_id;
+	uint32_t broadcast_id;
+} source;
+
+static uint32_t requested_bis[CONFIG_BT_BAP_BASS_MAX_SUBGROUPS];
+static uint8_t received_code[BT_ISO_BROADCAST_CODE_SIZE];
+
+static void sync_timeout_handler(struct k_work *work);
+static K_WORK_DELAYABLE_DEFINE(sync_timeout_work, sync_timeout_handler);
+
+static void event_publish(const struct bt_mgmt_msg *msg)
+{
+	int ret = zbus_chan_pub(&bt_mgmt_chan, msg, K_MSEC(5));
+
+	if (ret) {
+		LOG_ERR("Failed to publish broadcast event %d: %d", msg->event, ret);
+	}
+}
+
+static uint16_t interval_to_sync_timeout(uint16_t interval)
+{
+	if (interval == BT_BAP_PA_INTERVAL_UNKNOWN) {
+		return PA_SYNC_TIMEOUT_DEFAULT;
+	}
+
+	const uint32_t interval_ms = BT_GAP_PER_ADV_INTERVAL_TO_MS(interval);
+	const uint32_t timeout = (interval_ms * PA_SYNC_INTERVAL_TO_TIMEOUT_RATIO) / 10;
+
+	return CLAMP(timeout, BT_GAP_PER_ADV_MIN_TIMEOUT, BT_GAP_PER_ADV_MAX_TIMEOUT);
+}
+
+/* Call with sync_lock held. */
+static void sync_abort(void)
+{
+	const enum sync_phase old_phase = phase;
+	int ret;
+
+	phase = SYNC_IDLE;
+	(void)k_work_cancel_delayable(&sync_timeout_work);
+
+	if (pending_sync != NULL) {
+		struct bt_le_per_adv_sync *sync = pending_sync;
+
+		pending_sync = NULL;
+		ret = bt_le_per_adv_sync_delete(sync);
+		if (ret) {
+			LOG_WRN("Failed to cancel PA sync: %d", ret);
+		}
+	}
+
+	if (old_phase == SYNC_SCAN || old_phase == SYNC_CREATE) {
+		ret = bt_le_scan_stop();
+		if (ret && ret != -EALREADY) {
+			LOG_WRN("Failed to stop scan: %d", ret);
+		}
+	}
+}
+
+/* Call with sync_lock held. */
+static int source_scan(void)
+{
+	int ret = bt_mgmt_scan_start(SCAN_INTERVAL, SCAN_WINDOW, BT_MGMT_SCAN_TYPE_BROADCAST, NULL,
+				     source.broadcast_id);
+
+	if (ret) {
+		LOG_WRN("Failed to scan for broadcast 0x%06x: %d", source.broadcast_id, ret);
+		return ret;
+	}
+
+	phase = SYNC_SCAN;
+	(void)k_work_reschedule(&sync_timeout_work, SCAN_WAIT);
+
+	return 0;
+}
+
+static void sync_timeout_handler(struct k_work *work)
+{
+	const struct bt_mgmt_msg msg = {.event = BT_MGMT_BROADCAST_SINK_DISABLE};
+	enum sync_phase timed_out;
+	uint8_t src_id;
+
+	ARG_UNUSED(work);
+
+	/* Never block the system work queue on a Bluetooth callback. */
+	if (k_mutex_lock(&sync_lock, K_NO_WAIT)) {
+		(void)k_work_schedule(&sync_timeout_work, K_MSEC(50));
+		return;
+	}
+
+	timed_out = phase;
+	src_id = source.src_id;
+	if (timed_out != SYNC_IDLE) {
+		sync_abort();
+		source.valid = false;
+	}
+	k_mutex_unlock(&sync_lock);
+
+	if (timed_out == SYNC_IDLE) {
+		return;
+	}
+
+	LOG_INF("Broadcast not found (%s)", timed_out == SYNC_PAST ? "no sync transfer" : "scan");
+	(void)bt_bap_scan_delegator_set_pa_state(src_id, timed_out == SYNC_PAST
+								 ? BT_BAP_PA_STATE_NO_PAST
+								 : BT_BAP_PA_STATE_FAILED);
+	/* Free the only receive state, or no other phone could add a source. */
+	(void)bt_bap_scan_delegator_rem_src(src_id);
+	event_publish(&msg);
+}
+
+static bool broadcast_id_cb(struct bt_data *data, void *user_data)
+{
+	uint32_t *broadcast_id = user_data;
+
+	if (data->type == BT_DATA_SVC_DATA16 &&
+	    data->data_len >= BT_UUID_SIZE_16 + BT_AUDIO_BROADCAST_ID_SIZE &&
+	    sys_get_le16(data->data) == BT_UUID_BROADCAST_AUDIO_VAL) {
+		*broadcast_id = sys_get_le24(data->data + BT_UUID_SIZE_16);
+		return false;
+	}
+
+	return true;
+}
+
+static void scan_recv_cb(const struct bt_le_scan_recv_info *info, struct net_buf_simple *ad)
+{
+	uint32_t broadcast_id = BRDCAST_ID_NOT_USED;
+	int ret;
+
+	/* We are only interested in non-connectable periodic advertisers */
+	if (phase != SYNC_SCAN || (info->adv_props & BT_GAP_ADV_PROP_CONNECTABLE) ||
+	    info->interval == 0) {
+		return;
+	}
+
+	bt_data_parse(ad, broadcast_id_cb, &broadcast_id);
+
+	k_mutex_lock(&sync_lock, K_FOREVER);
+	if (phase == SYNC_SCAN && broadcast_id == source.broadcast_id) {
+		struct bt_le_per_adv_sync_param param = {
+			.sid = info->sid,
+			.skip = PA_SYNC_SKIP,
+			.timeout = interval_to_sync_timeout(info->interval),
+		};
+
+		bt_addr_le_copy(&param.addr, info->addr);
+		ret = bt_le_per_adv_sync_create(&param, &pending_sync);
+		if (ret) {
+			LOG_ERR("Could not sync to PA: %d", ret);
+			pending_sync = NULL;
+		} else {
+			phase = SYNC_CREATE;
+		}
+	}
+	k_mutex_unlock(&sync_lock);
+}
+
+static struct bt_le_scan_cb scan_callbacks = {
+	.recv = scan_recv_cb,
+};
+
+static void pa_synced_cb(struct bt_le_per_adv_sync *sync,
+			 struct bt_le_per_adv_sync_synced_info *info)
+{
+	struct bt_mgmt_msg msg = {
+		.event = BT_MGMT_PA_SYNCED,
+		.pa_sync = sync,
+	};
+	bool expected;
+
+	k_mutex_lock(&sync_lock, K_FOREVER);
+	expected = (phase == SYNC_PAST && info->conn != NULL) ||
+		   (phase == SYNC_CREATE && sync == pending_sync);
+	if (expected) {
+		pending_sync = NULL;
+		active_sync = sync;
+		msg.broadcast_id = source.broadcast_id;
+		sync_abort();
+	}
+	k_mutex_unlock(&sync_lock);
+
+	if (!expected) {
+		LOG_WRN("Dropping unexpected PA sync");
+		(void)bt_le_per_adv_sync_delete(sync);
+		return;
+	}
+
+	LOG_INF("PA synced to broadcast 0x%06x", msg.broadcast_id);
+	event_publish(&msg);
+}
+
+static void pa_sync_terminated_cb(struct bt_le_per_adv_sync *sync,
+				  const struct bt_le_per_adv_sync_term_info *info)
+{
+	k_mutex_lock(&sync_lock, K_FOREVER);
+	if (sync == active_sync) {
+		active_sync = NULL;
+	}
+	if (phase == SYNC_CREATE && sync == pending_sync) {
+		/* Not established: keep scanning until the timeout. */
+		pending_sync = NULL;
+		phase = SYNC_SCAN;
+		k_mutex_unlock(&sync_lock);
+		return;
+	}
+	k_mutex_unlock(&sync_lock);
+
+	if (info->reason != BT_HCI_ERR_LOCALHOST_TERM_CONN) {
+		const struct bt_mgmt_msg msg = {
+			.event = BT_MGMT_PA_SYNC_LOST,
+			.pa_sync = sync,
+			.pa_sync_term_reason = info->reason,
+		};
+
+		LOG_INF("PA sync lost, reason 0x%02x", info->reason);
+		event_publish(&msg);
+	}
+}
+
+static struct bt_le_per_adv_sync_cb sync_callbacks = {
+	.synced = pa_synced_cb,
+	.term = pa_sync_terminated_cb,
+};
+
+static int pa_sync_req_cb(struct bt_conn *conn,
+			  const struct bt_bap_scan_delegator_recv_state *recv_state,
+			  bool past_avail, uint16_t pa_interval)
+{
+	int ret = -ENOTSUP;
+
+	LOG_INF("Phone requests broadcast 0x%06x (PAST: %d)", recv_state->broadcast_id, past_avail);
+
+	k_mutex_lock(&sync_lock, K_FOREVER);
+	sync_abort();
+	source.valid = true;
+	source.src_id = recv_state->src_id;
+	source.broadcast_id = recv_state->broadcast_id;
+	/* bis_sync_req_cb() follows if the phone wants audio right away. */
+	memset(requested_bis, 0, sizeof(requested_bis));
+
+	if (past_avail) {
+		const struct bt_le_per_adv_sync_transfer_param param = {
+			.skip = PA_SYNC_SKIP,
+			.timeout = interval_to_sync_timeout(pa_interval),
+		};
+
+		ret = bt_le_per_adv_sync_transfer_subscribe(conn, &param);
+		if (ret == 0) {
+			phase = SYNC_PAST;
+			(void)k_work_reschedule(&sync_timeout_work, PAST_WAIT);
+			(void)bt_bap_scan_delegator_set_pa_state(source.src_id,
+								 BT_BAP_PA_STATE_INFO_REQ);
+		} else {
+			LOG_WRN("PAST not possible: %d", ret);
+		}
+	}
+	if (ret) {
+		ret = source_scan();
+	}
+	if (ret) {
+		source.valid = false;
+	}
+	k_mutex_unlock(&sync_lock);
+
+	return ret;
+}
+
+static void source_drop(void)
+{
+	const struct bt_mgmt_msg msg = {.event = BT_MGMT_BROADCAST_SINK_DISABLE};
+
+	k_mutex_lock(&sync_lock, K_FOREVER);
+	const bool was_pending = phase != SYNC_IDLE;
+
+	sync_abort();
+	source.valid = false;
+	if (was_pending) {
+		(void)bt_bap_scan_delegator_set_pa_state(source.src_id,
+							 BT_BAP_PA_STATE_NOT_SYNCED);
+	}
+	k_mutex_unlock(&sync_lock);
+
+	event_publish(&msg);
+}
+
+static int pa_sync_term_req_cb(struct bt_conn *conn,
+			       const struct bt_bap_scan_delegator_recv_state *recv_state)
+{
+	ARG_UNUSED(conn);
+	ARG_UNUSED(recv_state);
+
+	source_drop();
+	return 0;
+}
+
+static int remove_source_cb(struct bt_conn *conn, uint8_t src_id)
+{
+	ARG_UNUSED(conn);
+	ARG_UNUSED(src_id);
+
+	source_drop();
+	return 0;
+}
+
+static void broadcast_code_cb(struct bt_conn *conn,
+			      const struct bt_bap_scan_delegator_recv_state *recv_state,
+			      const uint8_t broadcast_code[BT_ISO_BROADCAST_CODE_SIZE])
+{
+	const struct bt_mgmt_msg msg = {
+		.event = BT_MGMT_BROADCAST_CODE_RECEIVED,
+		.broadcast_id = recv_state->broadcast_id,
+	};
+
+	ARG_UNUSED(conn);
+
+	k_mutex_lock(&sync_lock, K_FOREVER);
+	memcpy(received_code, broadcast_code, sizeof(received_code));
+	k_mutex_unlock(&sync_lock);
+	event_publish(&msg);
+}
+
+static int bis_sync_req_cb(struct bt_conn *conn,
 			   const struct bt_bap_scan_delegator_recv_state *recv_state,
-			   bool past_avail, uint16_t pa_interval)
- {
-	 int ret;
- 
-	 req_recv_state = recv_state;
- 
-	 if (recv_state->pa_sync_state == BT_BAP_PA_STATE_SYNCED ||
-		 recv_state->pa_sync_state == BT_BAP_PA_STATE_INFO_REQ) {
-		 LOG_DBG("Already syncing");
-		 /* TODO: Terminate existing sync and then sync to new?*/
-		 return -EALREADY;
-	 }
- 
-	 LOG_INF("broadcast ID received = %X", recv_state->broadcast_id);
-	 brcast_src_info.id = recv_state->broadcast_id;
- 
-	 if (IS_ENABLED(CONFIG_BT_PER_ADV_SYNC_TRANSFER_RECEIVER) && past_avail) {
-		 ret = pa_sync_past(conn, pa_interval);
-		 if (ret) {
-			 LOG_ERR("Subscribe to PA sync PAST failed, ret = %d", ret);
-			 return ret;
-		 }
- 
-		 ret = bt_bap_scan_delegator_set_pa_state(req_recv_state->src_id,
-							  BT_BAP_PA_STATE_INFO_REQ);
-		 if (ret) {
-			 LOG_ERR("Set PA state to INFO_REQ failed, err = %d", ret);
-			 return ret;
-		 }
- 
-	 } else if (brcast_src_info.id != INVALID_BROADCAST_ID) {
-		 ret = bt_mgmt_scan_start(0, 0, BT_MGMT_SCAN_TYPE_BROADCAST, NULL,
-					  brcast_src_info.id);
-		 return ret;
-	 }
- 
-	 return 0;
- }
- 
- static int pa_sync_term_req_cb(struct bt_conn *conn,
-					const struct bt_bap_scan_delegator_recv_state *recv_state)
- {
-	 int ret;
-	 struct bt_mgmt_msg msg;
- 
-	 msg.event = BT_MGMT_BROADCAST_SINK_DISABLE;
-	 ret = zbus_chan_pub(&bt_mgmt_chan, &msg, K_NO_WAIT);
-	 ERR_CHK(ret);
- 
-	 return 0;
- }
- 
- static void broadcast_code_cb(struct bt_conn *conn,
-				   const struct bt_bap_scan_delegator_recv_state *recv_state,
-				   const uint8_t broadcast_code[BT_ISO_BROADCAST_CODE_SIZE])
- {
-	 int ret;
-	 struct bt_mgmt_msg msg;
- 
-	 LOG_DBG("Broadcast code received for %p", (void *)recv_state);
-	 memcpy(bt_mgmt_broadcast_code, broadcast_code, BT_ISO_BROADCAST_CODE_SIZE);
- 
-	 msg.event = BT_MGMT_BROADCAST_CODE_RECEIVED;
-	 ret = zbus_chan_pub(&bt_mgmt_chan, &msg, K_NO_WAIT);
-	 ERR_CHK(ret);
- }
- 
- static int bis_sync_req_cb(struct bt_conn *conn,
-				const struct bt_bap_scan_delegator_recv_state *recv_state,
-				const uint32_t bis_sync_req[CONFIG_BT_BAP_BASS_MAX_SUBGROUPS])
- {
-	 int ret;
-	 struct bt_mgmt_msg msg;
- 
-	 /* Only support one subgroup for now */
-	 LOG_DBG("BIS sync request received for %p: 0x%08x", (void *)recv_state, bis_sync_req[0]);
-	 if (bis_sync_req[0] == BIS_SYNC_STATE_NOT_SYNCED) {
-		 msg.event = BT_MGMT_BROADCAST_SINK_DISABLE;
-		 ret = zbus_chan_pub(&bt_mgmt_chan, &msg, K_NO_WAIT);
-		 ERR_CHK(ret);
-	 }
- 
-	 return 0;
- }
- 
- static struct bt_bap_scan_delegator_cb scan_delegator_cbs = {
-	 .pa_sync_req = pa_sync_req_cb,
-	 .pa_sync_term_req = pa_sync_term_req_cb,
-	 .broadcast_code = broadcast_code_cb,
-	 .bis_sync_req = bis_sync_req_cb,
- };
- 
- void bt_mgmt_broadcast_code_ptr_get(uint8_t **broadcast_code_ptr)
- {
-	 if (broadcast_code_ptr == NULL) {
-		 LOG_ERR("Null pointer given");
-		 return;
-	 }
- 
-	 *broadcast_code_ptr = bt_mgmt_broadcast_code;
- }
- 
- void bt_mgmt_scan_delegator_init(void)
- {
-	 if (!scan_dlg_cb_registered) {
-		 bt_bap_scan_delegator_register(&scan_delegator_cbs);
-		 scan_dlg_cb_registered = true;
-	 }
- 
-	 if (!sync_cb_registered) {
-		 bt_le_per_adv_sync_cb_register(&sync_callbacks);
-		 sync_cb_registered = true;
-	 }
- }
- 
- int bt_mgmt_scan_for_broadcast_start(struct bt_le_scan_param *scan_param, char const *const name,
-					  uint32_t brdcast_id)
- {
-	 int ret;
- 
-	 if (!sync_cb_registered) {
-		 bt_le_per_adv_sync_cb_register(&sync_callbacks);
-		 sync_cb_registered = true;
-	 }
- 
-	 if (!scan_cb_registered) {
-		 scan_callback.recv = scan_recv_cb;
-		 bt_le_scan_cb_register(&scan_callback);
-		 scan_cb_registered = true;
-	 } else {
-		 if (name == srch_name && brdcast_id == BRDCAST_ID_NOT_USED) {
-			 return -EALREADY;
-		 }
-		 /* Might already be scanning, stop current scan to update param in case it has
-		  * changed.
-		  */
-		 ret = bt_le_scan_stop();
-		 if (ret && ret != -EALREADY) {
-			 LOG_ERR("Failed to stop scan: %d", ret);
-			 return ret;
-		 }
-	 }
- 
-	 srch_name = name;
-	 if (brdcast_id != BRDCAST_ID_NOT_USED) {
-		 srch_brdcast_id = brdcast_id;
-	 }
- 
-	 ret = bt_le_scan_start(scan_param, NULL);
-	 if (ret) {
-		 return ret;
-	 }
- 
-	 return 0;
- } 
+			   const uint32_t bis_sync_req[CONFIG_BT_BAP_BASS_MAX_SUBGROUPS])
+{
+	const struct bt_mgmt_msg msg = {.event = BT_MGMT_BROADCAST_BIS_SYNC_REQ};
+
+	ARG_UNUSED(conn);
+	ARG_UNUSED(recv_state);
+
+	LOG_DBG("BIS sync request 0x%08x", bis_sync_req[0]);
+	k_mutex_lock(&sync_lock, K_FOREVER);
+	memcpy(requested_bis, bis_sync_req, sizeof(requested_bis));
+	k_mutex_unlock(&sync_lock);
+	event_publish(&msg);
+
+	return 0;
+}
+
+static struct bt_bap_scan_delegator_cb scan_delegator_cbs = {
+	.pa_sync_req = pa_sync_req_cb,
+	.pa_sync_term_req = pa_sync_term_req_cb,
+	.remove_source = remove_source_cb,
+	.broadcast_code = broadcast_code_cb,
+	.bis_sync_req = bis_sync_req_cb,
+};
+
+void bt_mgmt_broadcast_code_get(uint8_t code[BT_ISO_BROADCAST_CODE_SIZE])
+{
+	k_mutex_lock(&sync_lock, K_FOREVER);
+	memcpy(code, received_code, sizeof(received_code));
+	k_mutex_unlock(&sync_lock);
+}
+
+void bt_mgmt_broadcast_bis_sync_get(uint32_t bis_sync[CONFIG_BT_BAP_BASS_MAX_SUBGROUPS])
+{
+	k_mutex_lock(&sync_lock, K_FOREVER);
+	memcpy(bis_sync, requested_bis, sizeof(requested_bis));
+	k_mutex_unlock(&sync_lock);
+}
+
+void bt_mgmt_broadcast_resync(void)
+{
+	k_mutex_lock(&sync_lock, K_FOREVER);
+	/* A new request from the phone takes precedence. */
+	if (source.valid && phase == SYNC_IDLE && active_sync == NULL) {
+		LOG_INF("Searching for lost broadcast 0x%06x", source.broadcast_id);
+		(void)source_scan();
+	}
+	k_mutex_unlock(&sync_lock);
+}
+
+int bt_mgmt_scan_delegator_init(void)
+{
+	int ret;
+
+	ret = bt_le_per_adv_sync_cb_register(&sync_callbacks);
+	if (ret) {
+		return ret;
+	}
+
+	ret = bt_le_scan_cb_register(&scan_callbacks);
+	if (ret) {
+		return ret;
+	}
+
+	return bt_bap_scan_delegator_register(&scan_delegator_cbs);
+}
+
+int bt_mgmt_scan_for_broadcast_start(struct bt_le_scan_param *scan_param, char const *const name,
+				     uint32_t brdcast_id)
+{
+	/* Sources are chosen on the phone, never by name. */
+	ARG_UNUSED(name);
+
+	if (brdcast_id == BRDCAST_ID_NOT_USED) {
+		return -EINVAL;
+	}
+
+	/* A second attempt needs reports of a broadcaster that was already seen. */
+	scan_param->options = BT_LE_SCAN_OPT_NONE;
+
+	return bt_le_scan_start(scan_param, NULL);
+}

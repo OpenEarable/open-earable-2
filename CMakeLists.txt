@@ -39,10 +39,6 @@ target_sources(app PRIVATE
     ${CMAKE_BINARY_DIR}/fw_info_app.c
     )
 
-if (CONFIG_BT_BAP_BROADCAST_SINK)
-	add_subdirectory(broadcast_sink)
-endif()
-
 if (CONFIG_BT_BAP_UNICAST_SERVER)
 	add_subdirectory(unicast_server)
 endif()

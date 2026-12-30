@@ -50,6 +50,8 @@ struct le_audio_msg {
 	uint8_t const *sirk;
 	struct stream_index idx;
 	struct bt_bap_stream *stream;
+	/* From the broadcast sink. conn is NULL then. */
+	bool broadcast;
 };
 
 enum tx_data_status {
@@ -86,6 +88,7 @@ enum bt_mgmt_evt_type {
 	BT_MGMT_DISCONNECTED,
 	BT_MGMT_BROADCAST_SINK_DISABLE,
 	BT_MGMT_BROADCAST_CODE_RECEIVED,
+	BT_MGMT_BROADCAST_BIS_SYNC_REQ,
 };
 
 struct bt_mgmt_msg {

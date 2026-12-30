@@ -24,6 +24,7 @@
 #include "zbus_common.h"
 #include "bt_mgmt.h"
 #include "bt_le_audio_tx.h"
+#include "broadcast_sink.h"
 #include "le_audio.h"
 #include "audio_sdu_timing.h"
 
@@ -91,11 +92,11 @@ static void le_audio_event_publish(enum le_audio_evt_type event, struct bt_conn 
 				   enum bt_audio_dir dir)
 {
 	int ret;
-	struct le_audio_msg msg;
-
-	msg.event = event;
-	msg.conn = conn;
-	msg.dir = dir;
+	const struct le_audio_msg msg = {
+		.event = event,
+		.conn = conn,
+		.dir = dir,
+	};
 
 	ret = zbus_chan_pub(&le_audio_chan, &msg, LE_AUDIO_ZBUS_EVENT_WAIT_TIME);
 	ERR_CHK(ret);
@@ -539,6 +540,15 @@ int le_audio_concurrent_sync_num_get(uint8_t *num_streams, enum bt_audio_locatio
 		LOG_ERR("Invalid input parameters");
 		return -EINVAL;
 	}
+
+#if defined(CONFIG_BT_AUDIO_AURACAST_SINK)
+	/* Configured unicast streams stay idle while a broadcast is played. */
+	if (broadcast_sink_is_streaming()) {
+		*num_streams = 1;
+		*locations = broadcast_sink_location_get();
+		return 0;
+	}
+#endif
 
 	*num_streams = concurrent_sink_streams_num;
 	*locations = 0;

@@ -19,6 +19,7 @@
 #include <zephyr/bluetooth/bluetooth.h>
 #include <zephyr/bluetooth/conn.h>
 #include <zephyr/bluetooth/audio/audio.h>
+#include <zephyr/bluetooth/iso.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -194,17 +195,24 @@ int bt_mgmt_adv_quiesce(void);
 bool bt_mgmt_adv_is_quiesced(void);
 
 
+#if defined(CONFIG_BT_AUDIO_AURACAST_SINK)
 /**
- * @brief	Scan delegator feature initialization.
- */
-void bt_mgmt_scan_delegator_init(void);
-
-/**
- * @brief	Get the pointer to broadcast code.
+ * @brief	Register the Broadcast Audio Scan Service, through which a phone
+ *		selects the broadcast to receive.
  *
- * @param[out]	broadcast_code_ptr	Pointer to the broadcast code.
+ * @return	0 if success, error otherwise.
  */
-void bt_mgmt_broadcast_code_ptr_get(uint8_t **broadcast_code_ptr);
+int bt_mgmt_scan_delegator_init(void);
+
+/** Get the code announced by BT_MGMT_BROADCAST_CODE_RECEIVED. */
+void bt_mgmt_broadcast_code_get(uint8_t code[BT_ISO_BROADCAST_CODE_SIZE]);
+
+/** Get the BIS_Sync fields, one per subgroup, that the phone wrote last. */
+void bt_mgmt_broadcast_bis_sync_get(uint32_t bis_sync[CONFIG_BT_BAP_BASS_MAX_SUBGROUPS]);
+
+/** Search for the selected broadcast again after its sync was lost. */
+void bt_mgmt_broadcast_resync(void);
+#endif /* CONFIG_BT_AUDIO_AURACAST_SINK */
 
 /**
  * @brief	Delete a periodic advertisement sync.
